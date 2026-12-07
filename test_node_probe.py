@@ -14,8 +14,19 @@ from unittest import mock
 import node_probe as p
 
 
-class InventoryTests(unittest.TestCase):
+class IsolatedLedgerTestCase(unittest.TestCase):
     def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        patcher = mock.patch.object(p, 'TRAFFIC_LEDGER', Path(temporary.name) / 'traffic.jsonl')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class InventoryTests(IsolatedLedgerTestCase):
+    def setUp(self):
+        super().setUp()
         self.config = {'proxy-providers': {'p': {'type': 'http', 'url': 'PRIVATE'}}}
         self.data = {'providers': {'p': {'proxies': [{'name': 'one'}, {'name': 'two'}]}}}
 
@@ -64,7 +75,7 @@ class InventoryTests(unittest.TestCase):
             p.validate_provider({'type': 'http'}, good + b'  - name: one\n    type: vmess\n')
 
 
-class ResultTests(unittest.TestCase):
+class ResultTests(IsolatedLedgerTestCase):
     def test_country_requires_authenticated_trace_shape(self):
         self.assertEqual(p.parse_country(200, b'fl=1\nh=chatgpt.com\nloc=JP\n'), 'JP')
         for status, body in [
@@ -144,7 +155,7 @@ print(p.stdout.readline().decode().strip(),flush=True)
         process.kill.assert_called_once()
 
 
-class PublicInterfaceTests(unittest.TestCase):
+class PublicInterfaceTests(IsolatedLedgerTestCase):
     def test_guard_signal_interrupt_crosses_real_probe_node(self):
         spec = importlib.util.spec_from_file_location('guard_interrupt_test',
                                                      Path(__file__).parent / 'ai-egress-guard.py')
@@ -237,13 +248,64 @@ class PublicInterfaceTests(unittest.TestCase):
         start.assert_not_called()
 
 
-class RunTests(unittest.TestCase):
+class TrafficTests(IsolatedLedgerTestCase):
+    def test_samples_require_nonnegative_integers_and_bounded_response(self):
+        with mock.patch.object(p, 'UnixHTTP') as http:
+            conn = http.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            for body, expected in [(b'{"uploadTotal":3,"downloadTotal":5}', (3, 5)),
+                                   (b'{"uploadTotal":true,"downloadTotal":5}', None),
+                                   (b'{"uploadTotal":-1,"downloadTotal":5}', None),
+                                   (b'{}', None), (b'x' * 65537, None)]:
+                response.read.return_value = body
+                self.assertEqual(p.traffic_sample('/local/socket'), expected)
+            http.assert_called_with('/local/socket', timeout=0.5)
+            conn.request.assert_called_with('GET', '/connections')
+
+    def test_records_deltas_or_explicit_unknown_and_private_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / 'ledger'
+            with mock.patch.object(p, 'TRAFFIC_LEDGER', ledger):
+                p.record_traffic((10, 20), (15, 29))
+                p.record_traffic(None, (15, 29))
+                p.record_traffic((10, 20), (9, 30))
+            rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+            self.assertEqual(ledger.stat().st_mode & 0o777, 0o600)
+            self.assertEqual((rows[0]['upload_bytes'], rows[0]['download_bytes']), (5, 9))
+            self.assertEqual(rows[0]['quality'], 'measured')
+            self.assertEqual(rows[0]['scope'], 'mihomo_proxy_logical_bytes')
+            self.assertEqual(rows[0]['kind'], 'isolated_proxy')
+            self.assertIsInstance(rows[0]['timestamp'], (float, int))
+            for row in rows[1:]:
+                self.assertEqual(row['quality'], 'unknown')
+                self.assertIsNone(row['upload_bytes'])
+                self.assertIsNone(row['download_bytes'])
+            self.assertEqual(set(rows[0]), {'timestamp', 'kind', 'scope', 'quality',
+                                             'upload_bytes', 'download_bytes'})
+
+    def test_ledger_lock_contention_does_not_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / 'ledger'
+            with mock.patch.object(p, 'TRAFFIC_LEDGER', ledger), \
+                 mock.patch.object(p.fcntl, 'flock', side_effect=BlockingIOError) as lock:
+                p.record_traffic((0, 0), (1, 2))
+            self.assertEqual(ledger.read_bytes(), b'')
+            self.assertEqual(lock.call_args.args[1], p.fcntl.LOCK_EX | p.fcntl.LOCK_NB)
+
+    def test_ledger_failure_is_best_effort(self):
+        with mock.patch.object(p, 'TRAFFIC_LEDGER', p.TRAFFIC_LEDGER.parent / 'missing' / 'ledger'):
+            p.record_traffic((0, 0), (1, 2))
+
+
+class RunTests(IsolatedLedgerTestCase):
     TRACE_JP = (200, {}, b'fl=1\nh=chatgpt.com\nloc=JP\n')
     TRACE_DE = (200, {}, b'fl=1\nh=chatgpt.com\nloc=DE\n')
     TRACE_UNKNOWN = (200, {}, b'<html>challenge</html>')
     OPENAI_401 = (401, {}, b'')
 
-    def run_isolated(self, responses, stop_mock=None, **kwargs):
+    def run_isolated(self, responses, stop_mock=None, sample_side_effect=None,
+                     record_side_effect=None, **kwargs):
         """Drive run() through a fully mocked isolated core.
 
         responses feeds request_through_proxy in call order (trace, then OpenAI).
@@ -266,9 +328,27 @@ class RunTests(unittest.TestCase):
                  mock.patch.object(p, 'start_supervised', return_value=(fake, 123)), \
                  mock.patch.object(p, 'wait_ready', return_value={'now': 'n', 'all': ['n']}), \
                  mock.patch.object(p, 'request_through_proxy', side_effect=responses) as request, \
+                 mock.patch.object(p, 'traffic_sample', side_effect=sample_side_effect, return_value=(0, 0)), \
+                 mock.patch.object(p, 'record_traffic', side_effect=record_side_effect), \
                  mock.patch.object(p, 'stop', new=stop_mock or mock.Mock()) as stop:
                 result = p.run('n', **kwargs)
         return result, request, stop, fake
+
+    def test_meter_failures_do_not_change_probe_or_cleanup(self):
+        result, request, stop, fake = self.run_isolated(
+            [self.TRACE_JP, self.OPENAI_401],
+            sample_side_effect=OSError('sample failed'),
+            record_side_effect=OSError('disk failed'))
+        self.assertTrue(result['openai_reachable'])
+        self.assertEqual(request.call_count, 2)
+        stop.assert_called_once_with(fake)
+
+    def test_meter_interrupt_still_cleans_up(self):
+        for samples in ([p.Interrupted()], [(0, 0), p.Interrupted()]):
+            stop = mock.Mock()
+            with self.subTest(samples=samples), self.assertRaises(p.Interrupted):
+                self.run_isolated([self.TRACE_DE], stop_mock=stop, sample_side_effect=samples)
+            stop.assert_called_once()
 
     def test_interruption_stops_isolated_core(self):
         stop = mock.Mock()

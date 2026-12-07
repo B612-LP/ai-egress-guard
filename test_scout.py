@@ -1,6 +1,9 @@
 """Offline scout regression tests; no Clash process or user files are touched."""
 import dataclasses
 import importlib.util
+import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import threading
@@ -12,6 +15,119 @@ ROOT = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('guard', ROOT / 'ai-egress-guard.py')
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
+
+
+class TrafficTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(self.tmp.cleanup)
+        self.g = guard.Guard(self.tmp.name)
+        self.path = self.g.root / 'ai-egress-traffic-live.jsonl'
+
+    def events(self):
+        return [json.loads(line) for line in self.path.read_text().splitlines()]
+
+    def test_probe_success_http_and_byte_accounting(self):
+        for code in ('200', '401', '403'):
+            self.g.run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, code+'\n125\n5\n90\n12', ''))
+            self.assertEqual(self.g.probe(), code != '403')
+        for event in self.events():
+            self.assertEqual(event['kind'], 'production_http')
+            self.assertEqual(event['quality'], 'partial')
+            self.assertEqual(event['bytes'], dict(request_headers=None, upload_body=5,
+                                                   response_headers=None, download_body=12))
+            self.assertIsInstance(event['timestamp'], (int, float))
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertIn('%{size_request}', self.g.run.call_args.args[0][-2])
+
+    def test_probe_failures_and_invalid_metrics_do_not_invent_zeros(self):
+        cases = [(28, '000\n120\n0\n30\n0', 'unknown', (None, None, None, None)),
+                 (28, '000\n120\n0\n30\n3', 'partial', (None, None, None, 3)),
+                 (1, '', 'unknown', (None, None, None, None)),
+                 (0, '200\nbad\n0\n40\n3', 'partial', (None, 0, None, 3)),
+                 (0, '401', 'unknown', (None, None, None, None))]
+        for rc, output, quality, counts in cases:
+            self.g.run = mock.Mock(return_value=subprocess.CompletedProcess([], rc, output, ''))
+            self.assertEqual(self.g.probe(), rc == 0)
+            event = self.events()[-1]
+            self.assertEqual(event['quality'], quality)
+            self.assertEqual(tuple(event['bytes'].values()), counts)
+
+    def test_healthcheck_attempt_even_on_control_failure(self):
+        self.g.api = mock.Mock(side_effect=guard.ControlError('offline'))
+        self.assertIsNone(self.g.delay('private-node', 'private-provider'))
+        self.assertIsNone(self.g.delay('private-node'))
+        events = self.events()
+        self.assertEqual(len(events), 2)
+        for event in events:
+            self.assertEqual(event['kind'], 'provider_healthcheck')
+            self.assertEqual(event['quality'], 'unknown')
+            self.assertIsNone(event['bytes'])
+        self.assertNotIn('private', self.path.read_text())
+
+    def test_write_failure_does_not_change_probe_or_delay(self):
+        self.g.run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '200\n10\n0\n10\n1', ''))
+        self.g.api = mock.Mock(return_value={'delay': 23})
+        with mock.patch.object(guard.os, 'open', side_effect=OSError('disk')):
+            self.assertTrue(self.g.probe())
+            self.assertEqual(self.g.delay('n', 'p'), 23)
+
+    def test_concurrent_process_appends_are_complete(self):
+        pids = []
+        for _ in range(4):
+            pid = os.fork()
+            if pid == 0:
+                for _ in range(40):
+                    self.g.traffic('provider_healthcheck', 'unknown', None)
+                os._exit(0)
+            pids.append(pid)
+        for pid in pids:
+            _, status = os.waitpid(pid, 0)
+            self.assertEqual(status, 0)
+        events = self.events()
+        # Lock contention intentionally drops events instead of stalling probes.
+        self.assertGreater(len(events), 0)
+        self.assertLessEqual(len(events), 160)
+        self.assertTrue(all(e['kind'] == 'provider_healthcheck' for e in events))
+
+    def test_unsafe_traffic_file_is_never_modified(self):
+        target = self.g.root / 'target'
+        target.write_text('protected')
+        target.chmod(0o644)
+        self.path.symlink_to(target)
+        self.g.traffic('provider_healthcheck', 'unknown', None)
+        self.assertEqual(target.read_text(), 'protected')
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        self.path.unlink()
+        self.path.write_text('existing')
+        self.path.chmod(0o644)
+        self.g.traffic('provider_healthcheck', 'unknown', None)
+        self.assertEqual(self.path.read_text(), 'existing')
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o644)
+        self.path.unlink()
+        os.mkfifo(self.path, 0o600)
+        self.g.traffic('provider_healthcheck', 'unknown', None)
+        self.assertTrue(self.path.is_fifo())
+
+    def test_foreign_owner_is_not_written_or_chmodded(self):
+        self.path.write_text('existing')
+        self.path.chmod(0o600)
+        from types import SimpleNamespace
+        fake = SimpleNamespace(st_mode=self.path.stat().st_mode, st_uid=os.getuid() + 1)
+        with mock.patch.object(guard.os, 'fstat', return_value=fake):
+            self.g.traffic('provider_healthcheck', 'unknown', None)
+        self.assertEqual(self.path.read_text(), 'existing')
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_contended_log_lock_does_not_block_probe(self):
+        self.g.run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '200\n10\n0\n10\n1', ''))
+        self.path.touch(mode=0o600)
+        with self.path.open('a') as held:
+            guard.fcntl.flock(held, guard.fcntl.LOCK_EX)
+            start = time.monotonic()
+            self.assertTrue(self.g.probe())
+            self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(self.path.read_text(), '')
 
 
 class FakeGuard(guard.Guard):

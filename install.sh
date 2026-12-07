@@ -12,6 +12,7 @@ install -m 755 "$SRC/ai-egress-guard.py" "$BIN/ai-egress-guard.py"
 # Helper modules imported by the guard at runtime (region census / isolated probe).
 install -m 644 "$SRC/region.py" "$BIN/region.py"
 install -m 644 "$SRC/node_probe.py" "$BIN/node_probe.py"
+install -m 755 "$SRC/traffic_report.py" "$BIN/ai-egress-traffic-report.py"
 install -m 755 "$SRC/ai-egress-guard.sh" "$BIN/ai-egress-guard.sh"
 
 for f in com.b612.ai-egress-guard com.b612.ai-egress-scout; do

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -196,10 +197,63 @@ class Guard:
             raise ContextChanged('Members changed while reading context')
         return epoch, members, latest['now']
 
+    def traffic(self, kind, quality, sizes):
+        """Best-effort, process-safe append; telemetry must not affect the guard."""
+        try:
+            record = dict(timestamp=time.time(), kind=kind, quality=quality, bytes=sizes)
+            data = (json.dumps(record, separators=(',', ':')) + '\n').encode('utf-8')
+            fd = os.open(self.root / 'ai-egress-traffic-live.jsonl',
+                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    return
+                # Contention must never stall the guard; dropping telemetry is
+                # preferable to delaying a probe or the recovery loop.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    while data:
+                        written = os.write(fd, data)
+                        if written <= 0:
+                            break
+                        data = data[written:]
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
+
     def probe(self):
-        r = self.run(['curl', '-q', '-sS', '--connect-timeout', '3', '-m', '6',
-                      '-x', PROXY, '--noproxy', '', '-o', '/dev/null', '-w', '%{http_code}', URL], 7)
-        return r.returncode == 0 and r.stdout in ('200', '401')
+        # The system curl reports size_request=0 even when HTTPS request headers
+        # were sent, and size_header includes the local proxy's CONNECT response.
+        # Neither is a reliable target-HTTP header count; leave both unknown.
+        # Body counters exclude headers; a successful bodyless GET uploads zero.
+        fmt = '%{http_code}\n%{size_request}\n%{size_upload}\n%{size_header}\n%{size_download}'
+        sizes = dict(request_headers=None, upload_body=None, response_headers=None, download_body=None)
+        r = None
+        try:
+            r = self.run(['curl', '-q', '-sS', '--connect-timeout', '3', '-m', '6',
+                          '-x', PROXY, '--noproxy', '', '-o', '/dev/null', '-w', fmt, URL], 7)
+            parts = r.stdout.splitlines()
+            code = parts[0] if parts else ''
+            values = []
+            for value in parts[1:5]:
+                values.append(int(value) if re.fullmatch(r'[0-9]{1,18}', value) else None)
+            values += [None] * (4 - len(values))
+            _, upload, _, download = values
+            # On failure curl can report zero even when the transfer is unknown.
+            def observed(value):
+                return value if value is not None and (not r.returncode or value > 0) else None
+            sizes['upload_body'] = observed(upload)
+            sizes['download_body'] = observed(download)
+            quality = ('measured' if not r.returncode and all(v is not None for v in sizes.values())
+                       else 'partial' if any(v is not None for v in sizes.values()) else 'unknown')
+            self.traffic('production_http', quality, sizes)
+            return r.returncode == 0 and code in ('200', '401')
+        except BaseException:
+            self.traffic('production_http', 'unknown', sizes)
+            raise
 
     def base_network_ok(self):
         tests = [('https://captive.apple.com/hotspot-detect.html',
@@ -223,6 +277,9 @@ class Guard:
                     + quote(node, safe='') + '/healthcheck')
         else:
             path = 'proxies/' + quote(node, safe='') + '/delay'
+        # The local control request invokes a remote probe inside mihomo; its
+        # traffic is not exposed by the control response and cannot be inferred.
+        self.traffic('provider_healthcheck', 'unknown', None)
         try:
             d = self.api(path + '?timeout=5000&url=' + quote(URL, safe=''), timeout=7)
             value = d.get('delay') if isinstance(d, dict) else None

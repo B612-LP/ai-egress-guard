@@ -6,6 +6,7 @@ Node names must be globally unambiguous in the live provider inventory.
 """
 import argparse
 import collections
+import fcntl
 import glob
 import hashlib
 import http.client
@@ -17,6 +18,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import ssl
 import subprocess
 import sys
@@ -35,6 +37,7 @@ MIHOMO = '/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo'
 GROUP = 'AI-AUTO'
 GROUP_TEST = '__isolated_probe__'
 MAX_BODY = 16384
+TRAFFIC_LEDGER = HOME / '.dsh/state/ai-egress-traffic-live.jsonl'
 ALLOWED_TYPES = {'vless', 'vmess', 'ss', 'ssr', 'trojan', 'hysteria', 'hysteria2', 'tuic'}
 
 
@@ -76,6 +79,54 @@ def unix_get(path, route, secret=None):
         raise ProbeError('controller request failed') from None
     finally:
         c.close()
+
+
+def traffic_sample(controller):
+    """Read only this isolated controller, with a short bounded timeout."""
+    c = UnixHTTP(controller, timeout=0.5)
+    try:
+        c.request('GET', '/connections')
+        response = c.getresponse()
+        if response.status != 200:
+            return None
+        data = response.read(65537)
+        if len(data) > 65536:
+            return None
+        obj = json.loads(data)
+        values = (obj.get('uploadTotal'), obj.get('downloadTotal'))
+        if any(type(value) is not int or value < 0 for value in values):
+            return None
+        return values
+    except Exception:
+        return None
+    finally:
+        c.close()
+
+
+def record_traffic(before, after):
+    """Best-effort local record; never include node or controller details."""
+    try:
+        valid = (before is not None and after is not None and
+                 all(end >= start for start, end in zip(before, after)))
+        record = {'timestamp': time.time(), 'kind': 'isolated_proxy',
+                  'scope': 'mihomo_proxy_logical_bytes',
+                  'quality': 'measured' if valid else 'unknown',
+                  'upload_bytes': after[0] - before[0] if valid else None,
+                  'download_bytes': after[1] - before[1] if valid else None}
+        data = (json.dumps(record, separators=(',', ':')) + '\n').encode()
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        fd = os.open(str(TRAFFIC_LEDGER), flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return
+            # Cooperate with other ledger writers without delaying the probe.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
 
 
 def production_socket():
@@ -395,6 +446,8 @@ def run(node=None, region_only=False, provider_name=None, timeout=8, japan_only_
     validate_provider(provider, cache)
     port = free_port()
     process = None
+    meter_started = False
+    baseline = None
     with tempfile.TemporaryDirectory(prefix='mihomo-probe-', dir='/tmp') as temp:
         root = Path(temp)
         controller = root / 'control.sock'
@@ -410,6 +463,11 @@ def run(node=None, region_only=False, provider_name=None, timeout=8, japan_only_
             latest_provider, _, latest = choose_provider(unix_get(sock, '/providers/proxies', secret), node, config)
             if selected_provider != latest_provider or collections.Counter(expected_names) != collections.Counter(latest):
                 raise ProbeError('live provider changed before probe')
+            meter_started = True
+            try:
+                baseline = traffic_sample(controller)
+            except Exception:
+                pass
             country = None
             colo = None
             region_error = None
@@ -437,7 +495,18 @@ def run(node=None, region_only=False, provider_name=None, timeout=8, japan_only_
                     'openai_reachable': None if skip_openai else openai_status in (200, 401),
                     'openai_error': openai_error}
         finally:
-            stop(process)
+            try:
+                if meter_started:
+                    try:
+                        final_sample = traffic_sample(controller)
+                    except Exception:
+                        final_sample = None
+                    try:
+                        record_traffic(baseline, final_sample)
+                    except Exception:
+                        pass
+            finally:
+                stop(process)
 
 
 def probe_node(provider_name, node_name, timeout=8, japan_only_openai=True):
