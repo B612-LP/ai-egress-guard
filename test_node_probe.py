@@ -1,0 +1,217 @@
+import collections
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import tempfile
+import unittest
+from unittest import mock
+
+import node_probe as p
+
+
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {'proxy-providers': {'p': {'type': 'http', 'url': 'PRIVATE'}}}
+        self.data = {'providers': {'p': {'proxies': [{'name': 'one'}, {'name': 'two'}]}}}
+
+    def test_exact_unique_selection(self):
+        name, _, nodes = p.choose_provider(self.data, 'one', self.config)
+        self.assertEqual(name, 'p')
+        self.assertEqual(nodes, ['one', 'two'])
+        with self.assertRaises(p.ProbeError):
+            p.choose_provider(self.data, 'on', self.config)
+
+    def test_duplicate_across_providers_and_within_provider_rejected(self):
+        self.data['providers']['other'] = {'proxies': [{'name': 'one'}]}
+        with self.assertRaises(p.ProbeError):
+            p.choose_provider(self.data, 'one', self.config)
+        del self.data['providers']['other']
+        self.data['providers']['p']['proxies'].append({'name': 'one'})
+        with self.assertRaises(p.ProbeError):
+            p.choose_provider(self.data, 'one', self.config)
+
+    def test_unconfigured_or_invalid_inventory_rejected(self):
+        with self.assertRaises(p.ProbeError):
+            p.choose_provider(self.data, 'one', {})
+        with self.assertRaises(p.ProbeError):
+            p.provider_inventory({'providers': {'p': {'proxies': [{}]}}})
+
+    def test_cache_cannot_escape_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root.parent / 'not-a-probe-cache'
+            with self.assertRaises(p.ProbeError):
+                p.cache_path(root, {'path': str(outside)})
+            (root / 'cache').write_text('ok')
+            self.assertEqual(p.cache_path(root, {'path': 'cache'}), (root / 'cache').resolve())
+
+    def test_cache_validation_fail_closed(self):
+        good = b'proxies:\n  - name: one\n    type: vless\n    server: example.invalid\n'
+        p.validate_provider({'type': 'http'}, good)
+        for suffix in (b'    dialer-proxy: other\n', b'    interface-name: other\n', b'    plugin: external\n'):
+            with self.subTest(suffix=suffix), self.assertRaises(p.ProbeError):
+                p.validate_provider({'type': 'http'}, good + suffix)
+        with self.assertRaises(p.ProbeError):
+            p.validate_provider({'type': 'http', 'override': {'dialer-proxy': 'x'}}, good)
+        with self.assertRaises(p.ProbeError):
+            p.validate_provider({'type': 'http', 'override-expr': 'x'}, good)
+        with self.assertRaises(p.ProbeError):
+            p.validate_provider({'type': 'http'}, good + b'  - name: one\n    type: vmess\n')
+
+
+class ResultTests(unittest.TestCase):
+    def test_country_requires_authenticated_trace_shape(self):
+        self.assertEqual(p.parse_country(200, b'fl=1\nh=chatgpt.com\nloc=JP\n'), 'JP')
+        for status, body in [
+            (403, b'h=chatgpt.com\nloc=JP\n'),
+            (200, b'<html>challenge</html>'),
+            (200, b'h=other.example\nloc=JP\n'),
+            (200, b'h=chatgpt.com\nloc=JP\nloc=US\n'),
+            (200, b'h=chatgpt.com\nloc=Japan\n'),
+            (200, b'h=chatgpt.com\nloc=XX\n'),
+            (200, b'\xff'),
+        ]:
+            with self.subTest(status=status, body=body):
+                self.assertIsNone(p.parse_country(status, body))
+
+    def test_strict_isolated_selection_and_members(self):
+        p.verify_selection({'now': 'one', 'all': ['one', 'two']}, 'one', ['two', 'one'])
+        for group in [{'now': 'two', 'all': ['one', 'two']},
+                      {'now': 'one', 'all': ['one', 'one']},
+                      {'now': 'one', 'all': ['one']}]:
+            with self.subTest(group=group), self.assertRaises(p.ProbeError):
+                p.verify_selection(group, 'one', ['one', 'two'])
+
+    def test_isolation_config_disables_tun_and_network_provider(self):
+        cfg = p.isolated_config(12000, '/tmp/c.sock', {'type': 'http', 'url': 'SECRET'}, 'node')
+        self.assertEqual(cfg['bind-address'], '127.0.0.1')
+        self.assertFalse(cfg['allow-lan'])
+        self.assertFalse(cfg['tun']['enable'])
+        self.assertFalse(cfg['dns']['enable'])
+        self.assertEqual(cfg['proxy-providers']['isolated']['type'], 'file')
+        self.assertNotIn('SECRET', repr(cfg))
+        self.assertEqual(cfg['rules'], ['MATCH,' + p.GROUP_TEST])
+
+    def test_private_files_have_restricted_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'private'
+            p.private_write(path, b'private')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                p.private_write(path, b'override')
+
+    def test_body_cap_and_requests_are_tls_to_host(self):
+        with mock.patch.object(p.http.client, 'HTTPSConnection') as https:
+            conn = https.return_value
+            resp = conn.getresponse.return_value
+            resp.status = 200
+            resp.getheaders.return_value = []
+            resp.read.return_value = b'x' * (p.MAX_BODY + 1)
+            with self.assertRaises(p.ProbeError):
+                p.request_through_proxy(1234, '/cdn-cgi/trace')
+            conn.set_tunnel.assert_called_once_with('chatgpt.com', 443)
+            conn.close.assert_called_once()
+
+    def test_supervisor_cleans_after_caller_exit(self):
+        root = tempfile.mkdtemp(prefix='mihomo-probe-', dir='/tmp')
+        private = Path(root) / 'secret'
+        private.write_text('test-only')
+        driver = '''import os,subprocess,sys
+import node_probe
+p=subprocess.Popen([sys.executable,'-c',node_probe.SUPERVISOR,str(os.getpid()),'10',sys.argv[1],sys.executable,'-c','import time;time.sleep(30)'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+print(p.stdout.readline().decode().strip(),flush=True)
+'''
+        proc = subprocess.run([sys.executable, '-c', driver, root], capture_output=True,
+                              text=True, timeout=5, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(proc.stdout.strip().isdigit())
+        end = time.monotonic() + 4
+        while Path(root).exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertFalse(Path(root).exists(), 'supervisor left a private directory after parent exit')
+
+    def test_stop_kills_after_timeout(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired('x', 3), 0]
+        p.stop(process)
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
+
+
+class PublicInterfaceTests(unittest.TestCase):
+    def test_success_keeps_country_and_reachability_independent(self):
+        value = {'country': None, 'region_error': 'unrecognized trace response',
+                 'openai_status': 401, 'openai_reachable': True, 'openai_error': None}
+        with mock.patch.object(p, 'run', return_value=value) as run:
+            result = p.probe_node('provider', 'node', 5)
+        self.assertEqual(result['country'], None)
+        self.assertTrue(result['reachable'])
+        self.assertEqual(result['reason'], 'unrecognized trace response')
+        run.assert_called_once_with('node', provider_name='provider', timeout=5)
+
+    def test_invalid_arguments_do_not_run(self):
+        with mock.patch.object(p, 'run') as run:
+            for provider, node, timeout in [('', 'n', 5), ('p', '', 5), ('p', 'n', 0),
+                                            ('p', 'n', float('nan')), ('p', 'n', True)]:
+                self.assertFalse(p.probe_node(provider, node, timeout)['reachable'])
+            run.assert_not_called()
+
+    def test_wrong_provider_is_rejected_before_start(self):
+        provider = {'type': 'http', 'url': 'PRIVATE'}
+        config = {'proxy-providers': {'actual': provider}}
+        inventory = {'providers': {'actual': {'proxies': [{'name': 'n'}]}}}
+        with mock.patch.object(p, 'check_version'), mock.patch.object(p, 'production_socket', return_value='sock'), \
+             mock.patch.object(p, 'load_config', return_value=config), \
+             mock.patch.object(p, 'unix_get', return_value=inventory), \
+             mock.patch.object(p, 'start_supervised') as start:
+            result = p.probe_node('other', 'n')
+        self.assertFalse(result['reachable'])
+        self.assertIn('requested provider', result['reason'])
+        start.assert_not_called()
+
+
+class RunTests(unittest.TestCase):
+    def test_region_failure_does_not_skip_openai_and_cleanup_runs(self):
+        provider = {'type': 'http', 'url': 'PRIVATE'}
+        inventory = {'providers': {'p': {'proxies': [{'name': 'n'}]}}}
+        config = {'proxy-providers': {'p': provider}}
+        fake = mock.Mock()
+        fake.pid = 123
+        fake.poll.return_value = None
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td) / 'cache'
+            cache.write_bytes(b'proxies:\n  - name: n\n    type: vless\n')
+            with mock.patch.object(p, 'check_version'), mock.patch.object(p, 'production_socket', return_value='sock'), \
+                 mock.patch.object(p, 'load_config', return_value=config), \
+                 mock.patch.object(p, 'unix_get', return_value=inventory), \
+                 mock.patch.object(p, 'cache_path', return_value=cache), \
+                 mock.patch.object(p, 'free_port', return_value=1234), \
+                 mock.patch.object(p, 'start_supervised', return_value=(fake, 123)), \
+                 mock.patch.object(p, 'wait_ready', return_value={'now': 'n', 'all': ['n']}), \
+                 mock.patch.object(p, 'request_through_proxy', side_effect=[p.ProbeError(), (401, {}, b'')]) as request, \
+                 mock.patch.object(p, 'stop') as stop:
+                result = p.run('n')
+        self.assertIsNone(result['country'])
+        self.assertTrue(result['openai_reachable'])
+        self.assertEqual(request.call_count, 2)
+        stop.assert_called_once_with(fake)
+
+    def test_no_request_when_selection_ambiguous(self):
+        data = {'providers': {'p': {'proxies': [{'name': 'n'}]},
+                              'q': {'proxies': [{'name': 'n'}]}}}
+        with mock.patch.object(p, 'check_version'), mock.patch.object(p, 'production_socket', return_value='sock'), \
+             mock.patch.object(p, 'load_config', return_value={}), \
+             mock.patch.object(p, 'unix_get', return_value=data), \
+             mock.patch.object(p, 'request_through_proxy') as request:
+            with self.assertRaises(p.ProbeError):
+                p.run('n')
+            request.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
