@@ -2,6 +2,7 @@
 """GPT egress check + independent read-only standby scout. Standard library only."""
 import argparse
 from contextlib import contextmanager, ExitStack
+import dataclasses
 import fcntl
 import glob
 import hashlib
@@ -17,17 +18,24 @@ import threading
 import time
 from urllib.parse import quote
 
+import region
+
 GROUP = 'AI-AUTO'
 URL = 'https://chatgpt.com/backend-api/me'
 PROXY = 'http://127.0.0.1:7897'
-TTL = 120
-REFRESH = 60
+# Keep a standby usable across one delayed five-minute refresh.
+TTL = 600
+REFRESH = 300
+NEW_CANDIDATE_LIMIT = 4
 COOLDOWN = 120
 SCOUT_LABEL = 'com.b612.ai-egress-scout'
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 BACKGROUND_CONCURRENCY = 2
 RECOVERY_CONCURRENCY = 6
 STANDBY_RETRY_DELAY = 2
+REGION_TTL = 6 * 60 * 60  # Suggested default; a JP record older than this is not a safe candidate.
+REGION_FILE = 'ai-egress-regions.json'
+CENSUS_LIMIT = 4  # Region re-observations per scout round (independent of new-candidate budget)
 
 
 def subscriptions(path):
@@ -90,6 +98,12 @@ class Guard:
         self.root = self.home / '.dsh/state'
         self.root.mkdir(parents=True, exist_ok=True)
         self.cache_path = self.root / 'ai-egress-standbys.json'
+        # Region observations are kept apart from the standby cache: they are
+        # slower, survive standby churn, and gate which nodes may be selected.
+        self.region_path = self.root / REGION_FILE
+        self._regions = None
+        # Independent of cache epochs: network/profile changes must not reset limits.
+        self.budget_path = self.root / 'ai-egress-scout-budget.json'
         self.subscriptions_path = self.root / 'ai-egress-subscriptions.json'
         self.state_path = self.root / 'ai-egress.json'
         self.log_path = self.home / 'Library/Logs/ai-egress-guard.log'
@@ -199,13 +213,153 @@ class Guard:
                 return True
         return False
 
-    def delay(self, node):
+    def delay(self, node, provider=None):
+        # Provider members are not reachable through /proxies/{name}/delay:
+        # that route only resolves global proxies and returned 404 for every
+        # candidate, which the old code collapsed into "node unavailable".
+        if provider:
+            path = ('providers/proxies/' + quote(provider, safe='') + '/'
+                    + quote(node, safe='') + '/healthcheck')
+        else:
+            path = 'proxies/' + quote(node, safe='') + '/delay'
         try:
-            d = self.api('proxies/' + quote(node, safe='') + '/delay?timeout=5000&url=' + quote(URL, safe=''), timeout=7)
+            d = self.api(path + '?timeout=5000&url=' + quote(URL, safe=''), timeout=7)
             value = d.get('delay') if isinstance(d, dict) else None
             return value if valid_delay(value) else None
         except ControlError:
             return None
+
+    def provider_of(self, node):
+        # Resolve the real subscription provider for a node name. Derived
+        # providers (AutoSelection/Fallback/default/...) duplicate subscription
+        # nodes and must never be treated as independent sources.
+        if not hasattr(self, '_providers') or self._providers is None:
+            try:
+                data = self.api('providers/proxies', timeout=4)
+                items = data.get('providers', {}) if isinstance(data, dict) else {}
+            except ControlError:
+                items = {}
+            self._providers = {name: [p.get('name') for p in v.get('proxies', []) if isinstance(p, dict)]
+                               for name, v in items.items() if isinstance(v, dict)}
+        hits = [prov for prov, names in self._providers.items() if node in names]
+        preferred = [prov for prov in hits if prov.startswith('AI-SUB-')]
+        if len(preferred) == 1:
+            return preferred[0]
+        if len(hits) == 1:
+            return hits[0]
+        return None
+
+    # ---- region observations -------------------------------------------------
+    def regions(self):
+        """Load {node: RegionRecord}; corrupt files yield an empty, re-learned table."""
+        if self._regions is None:
+            raw = load(self.region_path)
+            table = {}
+            for node, d in raw.items():
+                try:
+                    table[node] = region.RegionRecord(**d)
+                    region.due(table[node], time.time())  # validates consistency
+                except (TypeError, ValueError):
+                    continue
+            self._regions = table
+        return self._regions
+
+    def save_regions(self):
+        atomic(self.region_path, {n: dataclasses.asdict(r) for n, r in self.regions().items()})
+
+    def observe_region(self, node, provider, country_or_none):
+        """Record one observation for node; returns the updated record."""
+        now = time.time()
+        table = self.regions()
+        record = table.get(node) or region.RegionRecord(provider or 'unknown', node)
+        if provider and record.provider != provider:
+            record = region.RegionRecord(provider, node)
+        try:
+            updated = region.apply_observation(record, country_or_none, now)
+        except ValueError:
+            # Stale/corrupt state: rebuild from this observation only.
+            updated = region.apply_observation(region.RegionRecord(provider or 'unknown', node),
+                                               country_or_none, now)
+        table[node] = updated
+        self.save_regions()
+        return updated
+
+    def japan_eligible(self, node):
+        record = self.regions().get(node)
+        return record is not None and region.is_japan_eligible(record, time.time(), REGION_TTL)
+
+    def region_due(self, node):
+        record = self.regions().get(node)
+        return record is None or region.due(record, time.time())
+
+    def probe_region(self, node):
+        """Isolated real-egress probe for one node. Returns (country|None, reachable).
+
+        Never touches the production group; the probe runs through a short-lived
+        second mihomo core configured from the provider's own node definition.
+        Failures of every kind are reported as (None, False) so nothing is
+        promoted on incomplete evidence.
+        """
+        provider = self.provider_of(node)
+        if not provider:
+            return None, False
+        try:
+            import node_probe
+            result = node_probe.probe_node(provider, node)
+        except Exception as e:  # probe must never crash the scout
+            self.log('region_probe_error', node=node, error=type(e).__name__)
+            return None, False
+        country = result.get('country')
+        country = country if isinstance(country, str) and len(country) == 2 else None
+        return (country.upper() if country else None), bool(result.get('reachable'))
+
+    def region_filter(self, nodes):
+        """Probe new candidates; record observations; return Japan-eligible ones."""
+        eligible = []
+        for node in nodes:
+            country, reachable = self.probe_region(node)
+            self.observe_region(node, self.provider_of(node), country)
+            self.log('region_observed', node=node, country=country, reachable=reachable)
+            if country == 'JP' and reachable and self.japan_eligible(node):
+                eligible.append(node)
+        return eligible
+
+    def region_census(self, epoch, current, started):
+        """Re-observe due Japan nodes so drift is caught before reliance."""
+        with self.lock('ai-egress-recovery.lock', shared=True) as idle:
+            if not idle:
+                return
+        due = [n for n in self.members if n != current and self.region_due(n)]
+        if not due:
+            return
+        # Bounded: at most the rolling new-candidate limit per round, oldest due first.
+        table = self.regions()
+        due.sort(key=lambda n: table[n].next_check_at if table.get(n) and table[n].next_check_at else 0)
+        budget = self.reserve_region_census(due)
+        for node in budget:
+            live_epoch, _, live_current = self.context()
+            if live_epoch != epoch or live_current != current:
+                return
+            country, reachable = self.probe_region(node)
+            self.observe_region(node, self.provider_of(node), country)
+            self.log('region_census', node=node, country=country, reachable=reachable,
+                     duration_s=round(time.monotonic()-started, 3))
+        if budget:
+            self.save_regions()
+
+    def reserve_region_census(self, due):
+        """At most CENSUS_LIMIT re-observations per scout round, rotating."""
+        with self.lock('ai-egress-budget.lock', blocking=True):
+            budget = self.budget()
+            cursor = budget.get('census_cursor')
+            if cursor in due:
+                i = due.index(cursor) + 1
+                due = due[i:] + due[:i]
+            selected = due[:CENSUS_LIMIT]
+            if selected:
+                budget['census_cursor'] = selected[-1]
+                atomic(self.budget_path, budget)
+            return selected
 
     def log(self, event, **fields):
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +385,61 @@ class Guard:
                                             and mapping[n] != source else 1,
                                             members.index(n)))
 
+    def budget(self):
+        # Corrupt budget state must not silently grant a fresh allowance.
+        try:
+            value = json.loads(self.budget_path.read_text())
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            raise ContextChanged('Cannot read scout budget') from e
+        if not isinstance(value, dict):
+            raise ContextChanged('Invalid scout budget')
+        return value
+
+    def begin_scout_round(self):
+        # Claim the five-minute interval before any work, including failed or
+        # preempted work; force/kick and epoch changes do not override it.
+        with self.lock('ai-egress-budget.lock', blocking=True):
+            budget = self.budget()
+            now = time.time()
+            due = budget.get('next_scout', 0)
+            if not numeric(due):
+                raise ContextChanged('Invalid scout deadline')
+            if now < due:
+                return False
+            budget['next_scout'] = now + REFRESH
+            atomic(self.budget_path, budget)
+            return True
+
+    def reserve_candidates(self, members, current, excluded, limit, background):
+        # Advance before dispatch so failures, interruption and concurrent
+        # recovery cannot repeat the first candidates or reclaim their budget.
+        with self.lock('ai-egress-budget.lock', blocking=True):
+            budget = self.budget()
+            now = time.time()
+            order = self.ordered([n for n in members if n != current], members, current)
+            key = 'background_cursor' if background else 'recovery_cursor'
+            cursor = budget.get(key)
+            if cursor in order:
+                i = order.index(cursor) + 1
+                order = order[i:] + order[:i]
+            order = [n for n in order if n not in excluded]
+            if background:
+                attempts = budget.get('background_attempts', [])
+                if not isinstance(attempts, list) or any(not numeric(t) for t in attempts):
+                    raise ContextChanged('Invalid scout attempt history')
+                # Future timestamps are retained after a backwards clock change.
+                attempts = [t for t in attempts if now - t < REFRESH]
+                limit = min(limit, max(0, NEW_CANDIDATE_LIMIT - len(attempts)))
+            selected = order[:limit]
+            if selected:
+                budget[key] = selected[-1]
+                if background:
+                    budget['background_attempts'] = attempts + [now] * len(selected)
+                atomic(self.budget_path, budget)
+            return selected
+
     def ranked(self, records, members, current, failed=None):
         now = time.time()
         failed = failed if isinstance(failed, dict) else {}
@@ -244,6 +453,10 @@ class Guard:
             start = d.get('started_at', at)
             if (n not in members or n == current or not numeric(at) or not numeric(start)
                     or not 0 <= now-at < TTL or not valid_delay(d.get('delay_ms'))):
+                continue
+            # A standby must carry a fresh, valid Japan observation. Unknown or
+            # stale regions are never promoted to standby automatically.
+            if not self.japan_eligible(n):
                 continue
             failure = failed.get(n, 0)
             if numeric(failure) and failure >= start:
@@ -345,6 +558,8 @@ class Guard:
             if epoch != self.epoch:
                 self.record('network_unknown', current)
                 return
+            # Restoring the origin is a rollback to the pre-scan selection, not
+            # a new automatic choice; the origin gate applies when *selecting*.
             self.api('proxies/' + quote(GROUP, safe=''), {'name': self.origin})
             if self.current() != self.origin:
                 self.record('restore_failed', self.current())
@@ -407,9 +622,14 @@ class Guard:
                     d = cached[0]
                     if self.try_candidate(d['node'], tried, confirmed, started, d['delay_ms'], 'standby'):
                         return
-                # No wait for the scout: use a separate bounded pool for on-demand coarse checks.
-                remaining = [n for n in self.members if n not in tried]
-                scan = self.coarse_candidates(remaining)
+                # Standbys first, then no more than four new nodes per recovery.
+                # Reserve the rotation before dispatch, even if checks fail or stop.
+                remaining = self.reserve_candidates(self.members, self.last, tried,
+                                                    NEW_CANDIDATE_LIMIT, background=False)
+                # New candidates must prove a Japan egress before any group switch.
+                eligible = self.region_filter(remaining)
+                scan = self.coarse_candidates(eligible)
+                tried.update(n for n in remaining if n not in eligible)
                 try:
                     for d in scan:
                         if self.try_candidate(d['node'], tried, confirmed, started, d['delay_ms'], 'live'):
@@ -422,7 +642,13 @@ class Guard:
                     self.record('network_unknown', self.origin)
                     return
                 (self.root/'ai-egress.idle').write_text(str(time.time())+'\n')
-                self.record('unavailable', self.origin)
+                # Distinguish "candidates existed but failed verification" from
+                # "no candidate carried a valid Japan record at all".
+                if eligible:
+                    self.record('unavailable', self.origin)
+                else:
+                    self.record('no_japan_candidate', self.origin)
+                    self.log('no_japan_candidate', node=self.origin, reserved=len(remaining))
             except SelectionChanged as e:
                 self.restore_needed = False
                 self.record('selection_changed', str(e))
@@ -509,7 +735,7 @@ class Guard:
                                     return
                                 dispatched += 1
                             started_at = time.time()
-                            delay = self.delay(node)
+                            delay = self.delay(node, self.provider_of(node))
                             result = dict(node=node, delay_ms=delay if valid_delay(delay) else None,
                                           started_at=started_at, success_at=time.time(),
                                           completed_at=time.monotonic())
@@ -599,6 +825,8 @@ class Guard:
                 if (not force and cache.get('version') == CACHE_VERSION and cache.get('epoch') == epoch
                         and not invalidated and not network_recovered and 0 < due-now <= REFRESH):
                     return
+                if not self.begin_scout_round():
+                    return
                 if not self.base_network_ok():
                     self.cache_update(epoch, lambda c: c.update(candidates=[], next_refresh=now+REFRESH,
                                                                status='network_unknown', checked_at=now), background=True)
@@ -669,19 +897,29 @@ class Guard:
                     publish(results)
 
                 attempted = set(first)
-                rest = self.ordered([n for n in members if n != current and n not in attempted],
-                                    members, current)
-                while rest:
+                # New candidates must first earn a fresh Japan observation
+                # through the isolated per-node probe; only then does the cheap
+                # control-API latency check decide whether they become standbys.
+                while True:
                     current_cache = load(self.cache_path)
                     count = len(self.valid(current_cache, epoch, members, current))
                     if count >= 2:
                         break
-                    # Never dispatch more than the number still needed.
-                    nodes, rest = rest[:min(BACKGROUND_CONCURRENCY, 2-count)], rest[min(BACKGROUND_CONCURRENCY, 2-count):]
-                    results = batch(nodes)
-                    # New candidates have not been retained before; one failure is
-                    # enough to skip them for this round, not to evict a standby.
+                    nodes = self.reserve_candidates(members, current, attempted,
+                                                    min(BACKGROUND_CONCURRENCY, 2-count), True)
+                    if not nodes:
+                        break
+                    attempted.update(nodes)
+                    eligible = self.region_filter(nodes)
+                    results = batch(eligible) if eligible else []
+                    if len(results) != len(eligible):
+                        raise ContextChanged('Scout context changed or preempted')
                     publish(results)
+
+                # Periodic region census: re-observe nodes whose Japan record is
+                # due (every ~3h) so a drifted node loses eligibility before it
+                # is relied on. Bounded per round; never blocks standby work.
+                self.region_census(epoch, current, started)
 
                 with self.lock('ai-egress-recovery.lock', shared=True) as idle:
                     if not idle:
