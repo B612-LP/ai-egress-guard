@@ -152,7 +152,41 @@ class PublicInterfaceTests(unittest.TestCase):
         self.assertEqual(result['country'], None)
         self.assertTrue(result['reachable'])
         self.assertEqual(result['reason'], 'unrecognized trace response')
-        run.assert_called_once_with('node', provider_name='provider', timeout=5)
+        run.assert_called_once_with('node', provider_name='provider', timeout=5, japan_only_openai=True)
+
+    def test_non_japan_egress_is_not_tested(self):
+        value = {'country': 'DE', 'region_error': None, 'openai_status': None,
+                 'openai_reachable': None, 'openai_error': None}
+        with mock.patch.object(p, 'run', return_value=value):
+            result = p.probe_node('provider', 'node', 5)
+        self.assertIsNone(result['reachable'])
+        self.assertEqual(result['country'], 'DE')
+        self.assertEqual(result['reason'], 'non-japan egress')
+
+    def test_unknown_region_without_openai_keeps_region_error(self):
+        value = {'country': None, 'region_error': 'region request failed', 'openai_status': None,
+                 'openai_reachable': None, 'openai_error': None}
+        with mock.patch.object(p, 'run', return_value=value):
+            result = p.probe_node('provider', 'node', 5)
+        self.assertIsNone(result['reachable'])
+        self.assertEqual(result['reason'], 'region request failed')
+
+    def test_unexpected_openai_status_is_unreachable(self):
+        value = {'country': 'JP', 'region_error': None, 'openai_status': 403,
+                 'openai_reachable': False, 'openai_error': None}
+        with mock.patch.object(p, 'run', return_value=value):
+            result = p.probe_node('provider', 'node', 5)
+        self.assertIs(result['reachable'], False)
+        self.assertEqual(result['reason'], 'unexpected OpenAI HTTP status')
+
+    def test_japan_only_filter_is_passed_through(self):
+        value = {'country': 'DE', 'region_error': None, 'openai_status': 401,
+                 'openai_reachable': True, 'openai_error': None}
+        with mock.patch.object(p, 'run', return_value=value) as run:
+            result = p.probe_node('p', 'n', 5, japan_only_openai=False)
+        run.assert_called_once_with('n', provider_name='p', timeout=5, japan_only_openai=False)
+        self.assertIs(result['reachable'], True)
+        self.assertEqual(result['reason'], 'ok')
 
     def test_invalid_arguments_do_not_run(self):
         with mock.patch.object(p, 'run') as run:
@@ -177,7 +211,17 @@ class PublicInterfaceTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    def test_region_failure_does_not_skip_openai_and_cleanup_runs(self):
+    TRACE_JP = (200, {}, b'fl=1\nh=chatgpt.com\nloc=JP\n')
+    TRACE_DE = (200, {}, b'fl=1\nh=chatgpt.com\nloc=DE\n')
+    TRACE_UNKNOWN = (200, {}, b'<html>challenge</html>')
+    OPENAI_401 = (401, {}, b'')
+
+    def run_isolated(self, responses, **kwargs):
+        """Drive run() through a fully mocked isolated core.
+
+        responses feeds request_through_proxy in call order (trace, then OpenAI).
+        Returns (result, request, stop, fake) for assertions.
+        """
         provider = {'type': 'http', 'url': 'PRIVATE'}
         inventory = {'providers': {'p': {'proxies': [{'name': 'n'}]}}}
         config = {'proxy-providers': {'p': provider}}
@@ -194,13 +238,63 @@ class RunTests(unittest.TestCase):
                  mock.patch.object(p, 'free_port', return_value=1234), \
                  mock.patch.object(p, 'start_supervised', return_value=(fake, 123)), \
                  mock.patch.object(p, 'wait_ready', return_value={'now': 'n', 'all': ['n']}), \
-                 mock.patch.object(p, 'request_through_proxy', side_effect=[p.ProbeError(), (401, {}, b'')]) as request, \
+                 mock.patch.object(p, 'request_through_proxy', side_effect=responses) as request, \
                  mock.patch.object(p, 'stop') as stop:
-                result = p.run('n')
+                result = p.run('n', **kwargs)
+        return result, request, stop, fake
+
+    def test_region_failure_does_not_skip_openai_and_cleanup_runs(self):
+        result, request, stop, fake = self.run_isolated([p.ProbeError(), self.OPENAI_401])
         self.assertIsNone(result['country'])
+        self.assertEqual(result['region_error'], 'region request failed')
         self.assertTrue(result['openai_reachable'])
         self.assertEqual(request.call_count, 2)
         stop.assert_called_once_with(fake)
+
+    def test_non_japan_skips_openai_request(self):
+        result, request, _, _ = self.run_isolated([self.TRACE_DE])
+        self.assertEqual(result['country'], 'DE')
+        self.assertIsNone(result['region_error'])
+        self.assertIsNone(result['openai_reachable'])
+        self.assertIsNone(result['openai_status'])
+        self.assertIsNone(result['openai_error'])
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args_list, [mock.call(1234, '/cdn-cgi/trace', 8)])
+
+    def test_non_japan_sends_openai_request_when_filter_disabled(self):
+        result, request, _, _ = self.run_isolated([self.TRACE_DE, self.OPENAI_401], japan_only_openai=False)
+        self.assertEqual(result['country'], 'DE')
+        self.assertIs(result['openai_reachable'], True)
+        self.assertEqual(request.call_count, 2)
+
+    def test_japan_sends_openai_request(self):
+        result, request, _, _ = self.run_isolated([self.TRACE_JP, self.OPENAI_401])
+        self.assertEqual(result['country'], 'JP')
+        self.assertEqual(result['openai_status'], 401)
+        self.assertIs(result['openai_reachable'], True)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list, [mock.call(1234, '/cdn-cgi/trace', 8),
+                                                  mock.call(1234, '/backend-api/me', 8)])
+
+    def test_japan_unexpected_openai_status_is_unreachable(self):
+        result, request, _, _ = self.run_isolated([self.TRACE_JP, (403, {}, b'')])
+        self.assertEqual(result['country'], 'JP')
+        self.assertEqual(result['openai_status'], 403)
+        self.assertIs(result['openai_reachable'], False)
+        self.assertEqual(request.call_count, 2)
+
+    def test_unknown_country_sends_openai_request(self):
+        result, request, _, _ = self.run_isolated([self.TRACE_UNKNOWN, self.OPENAI_401])
+        self.assertIsNone(result['country'])
+        self.assertEqual(result['region_error'], 'unrecognized trace response')
+        self.assertIs(result['openai_reachable'], True)
+        self.assertEqual(request.call_count, 2)
+
+    def test_region_only_sends_only_trace_request(self):
+        result, request, _, _ = self.run_isolated([self.TRACE_JP], region_only=True)
+        self.assertEqual(result['country'], 'JP')
+        self.assertIsNone(result['openai_reachable'])
+        self.assertEqual(request.call_count, 1)
 
     def test_no_request_when_selection_ambiguous(self):
         data = {'providers': {'p': {'proxies': [{'name': 'n'}]},

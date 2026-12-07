@@ -267,8 +267,14 @@ class Guard:
     def save_regions(self):
         atomic(self.region_path, {n: dataclasses.asdict(r) for n, r in self.regions().items()})
 
-    def observe_region(self, node, provider, country_or_none):
-        """Record one observation for node; returns the updated record."""
+    def observe_region(self, node, provider, country_or_none, reachable=None):
+        """Record one observation for node; returns the updated record.
+
+        ``reachable`` is the second-layer evidence: True/False when the OpenAI
+        endpoint was actually tested through this node, None when it was not
+        (non-Japan egress, region unknown, or a region-only probe). Only a real
+        bool is applied; None leaves any earlier OpenAI result untouched.
+        """
         now = time.time()
         table = self.regions()
         record = table.get(node) or region.RegionRecord(provider or 'unknown', node)
@@ -280,13 +286,29 @@ class Guard:
             # Stale/corrupt state: rebuild from this observation only.
             updated = region.apply_observation(region.RegionRecord(provider or 'unknown', node),
                                                country_or_none, now)
+        if reachable is not None:
+            try:
+                updated = region.apply_openai(updated, bool(reachable), now)
+            except ValueError:
+                self.log('openai_observation_rejected', node=node, reachable=reachable)
         table[node] = updated
         self.save_regions()
         return updated
 
     def japan_eligible(self, node):
+        """First layer only: a fresh Japan region record, regardless of OpenAI."""
         record = self.regions().get(node)
         return record is not None and region.is_japan_eligible(record, time.time(), REGION_TTL)
+
+    def usable(self, node):
+        """Both layers: Japan egress *and* OpenAI endpoint confirmed reachable."""
+        record = self.regions().get(node)
+        return record is not None and region.is_usable(record, time.time(), REGION_TTL)
+
+    def openai_due(self, node):
+        record = self.regions().get(node)
+        return (record is not None and self.japan_eligible(node)
+                and region.openai_due(record, time.time()))
 
     def region_due(self, node):
         record = self.regions().get(node)
@@ -297,8 +319,10 @@ class Guard:
 
         Never touches the production group; the probe runs through a short-lived
         second mihomo core configured from the provider's own node definition.
-        Failures of every kind are reported as (None, False) so nothing is
-        promoted on incomplete evidence.
+        ``reachable`` is True/False when the OpenAI endpoint was tested through the
+        node, and None when the probe deliberately did not test it (no request is
+        sent through a non-Japan egress). Failures of every kind are reported as
+        (None, False) so nothing is promoted on incomplete evidence.
         """
         provider = self.provider_of(node)
         if not provider:
@@ -311,37 +335,93 @@ class Guard:
             return None, False
         country = result.get('country')
         country = country if isinstance(country, str) and len(country) == 2 else None
-        return (country.upper() if country else None), bool(result.get('reachable'))
+        reachable = result.get('reachable')
+        # Keep "not tested" (None) distinct from "tested and failed" (False);
+        # only an explicit True may promote a node.
+        reachable = None if reachable is None else bool(reachable)
+        return (country.upper() if country else None), reachable
 
     def region_filter(self, nodes):
-        """Probe new candidates; record observations; return Japan-eligible ones."""
+        """Probe candidates; record both layers; return nodes usable as standbys.
+
+        A node is returned only when this probe saw a Japan egress *and* the
+        OpenAI endpoint answered through it. Japan-only results stay in the
+        table for the daily OpenAI layer pass.
+        """
         eligible = []
         for node in nodes:
             country, reachable = self.probe_region(node)
-            self.observe_region(node, self.provider_of(node), country)
+            self.observe_region(node, self.provider_of(node), country, reachable)
             self.log('region_observed', node=node, country=country, reachable=reachable)
-            if country == 'JP' and reachable and self.japan_eligible(node):
+            if country == 'JP' and reachable is True and self.usable(node):
                 eligible.append(node)
         return eligible
 
-    def region_census(self, epoch, current, started):
-        """Re-observe due Japan nodes so drift is caught before reliance."""
+    def first_census(self, epoch, members, current, started):
+        """Learn the region of every member that has no record at all.
+
+        A node without a record can neither be ranked nor promoted, so a fresh
+        pool is censused within one scout round, batch by batch, outside the
+        rolling new-candidate budget: that budget only paces replenishment once
+        the pool is known. Records that exist but are due are left to
+        region_census. Stops quietly (never raises) when the selection, network
+        or subscriptions change, or a foreground recovery starts; the next round
+        resumes with whatever is still unrecorded. Returns whether the round may
+        continue.
+        """
+        table = self.regions()
+        unknown = [n for n in members if n != current and table.get(n) is None]
+        if not unknown:
+            return True
+
+        def live():
+            with self.lock('ai-egress-recovery.lock', shared=True) as idle:
+                if not idle:
+                    return False
+            live_epoch, _, live_current = self.context()
+            return live_epoch == epoch and live_current == current
+
+        order = self.ordered(unknown, members, current)
+        probed = japan = 0
+        self.log('first_census_started', total=len(order))
+        for i in range(0, len(order), BACKGROUND_CONCURRENCY):
+            if not live():
+                break
+            batch = order[i:i + BACKGROUND_CONCURRENCY]
+            japan += len(self.region_filter(batch))
+            probed += len(batch)
+        complete = probed == len(order) and live()
+        self.log('first_census_ended', total=len(order), probed=probed, japan=japan,
+                 complete=complete, duration_s=round(time.monotonic()-started, 3))
+        return complete
+
+    def region_census(self, epoch, members, current, started):
+        """Second layer and drift checks, bounded per scout round.
+
+        Two kinds of work, oldest first, sharing the ``CENSUS_LIMIT`` budget:
+        * a Japan record whose 3h region re-check is due (drift detection);
+        * a Japan record whose daily OpenAI re-check is due (layer two).
+        Each probe refreshes both layers for the node at once, so a node that is
+        due on either schedule is probed once. Nodes whose record is unknown or
+        non-Japan are left on their own backoff (``region_due``) and are not
+        re-probed here.
+        """
         with self.lock('ai-egress-recovery.lock', shared=True) as idle:
             if not idle:
                 return
-        due = [n for n in self.members if n != current and self.region_due(n)]
+        table = self.regions()
+        due = [n for n in members if n != current and n in table and table[n].last_valid_country == 'JP'
+               and (self.region_due(n) or self.openai_due(n))]
         if not due:
             return
-        # Bounded: at most the rolling new-candidate limit per round, oldest due first.
-        table = self.regions()
-        due.sort(key=lambda n: table[n].next_check_at if table.get(n) and table[n].next_check_at else 0)
+        due.sort(key=lambda n: min(table[n].next_check_at or 0, table[n].openai_next_check_at or 0))
         budget = self.reserve_region_census(due)
         for node in budget:
             live_epoch, _, live_current = self.context()
             if live_epoch != epoch or live_current != current:
                 return
             country, reachable = self.probe_region(node)
-            self.observe_region(node, self.provider_of(node), country)
+            self.observe_region(node, self.provider_of(node), country, reachable)
             self.log('region_census', node=node, country=country, reachable=reachable,
                      duration_s=round(time.monotonic()-started, 3))
         if budget:
@@ -454,9 +534,10 @@ class Guard:
             if (n not in members or n == current or not numeric(at) or not numeric(start)
                     or not 0 <= now-at < TTL or not valid_delay(d.get('delay_ms'))):
                 continue
-            # A standby must carry a fresh, valid Japan observation. Unknown or
-            # stale regions are never promoted to standby automatically.
-            if not self.japan_eligible(n):
+            # A standby must carry a fresh, valid Japan observation *and* a
+            # confirmed-reachable OpenAI result. Unknown, stale or untested
+            # nodes are never promoted to standby automatically.
+            if not self.usable(n):
                 continue
             failure = failed.get(n, 0)
             if numeric(failure) and failure >= start:
@@ -896,6 +977,13 @@ class Guard:
                         results = [retried.get(r['node'], r) for r in results]
                     publish(results)
 
+                # First-time census: members with no region record at all are
+                # probed in this round, outside the standby-replenishment budget,
+                # so a fresh pool is learned once instead of four nodes per five
+                # minutes. An interruption is normal; the next round resumes.
+                if not self.first_census(epoch, members, current, started):
+                    return
+
                 attempted = set(first)
                 # New candidates must first earn a fresh Japan observation
                 # through the isolated per-node probe; only then does the cheap
@@ -905,8 +993,17 @@ class Guard:
                     count = len(self.valid(current_cache, epoch, members, current))
                     if count >= 2:
                         break
-                    nodes = self.reserve_candidates(members, current, attempted,
-                                                    min(BACKGROUND_CONCURRENCY, 2-count), True)
+                    limit = min(BACKGROUND_CONCURRENCY, 2-count)
+                    # Members already recorded as Japan (first census or an earlier
+                    # round) are confirmed and promoted without spending the slow
+                    # replenishment budget; only the shortfall falls back to the
+                    # rotating, budget-limited reservation.
+                    preferred = self.ordered([n for n in members if n != current and n not in attempted
+                                               and self.japan_eligible(n)], members, current)
+                    nodes = preferred[:limit]
+                    if len(nodes) < limit:
+                        nodes += self.reserve_candidates(members, current, attempted | set(nodes),
+                                                         limit - len(nodes), True)
                     if not nodes:
                         break
                     attempted.update(nodes)
@@ -916,10 +1013,11 @@ class Guard:
                         raise ContextChanged('Scout context changed or preempted')
                     publish(results)
 
-                # Periodic region census: re-observe nodes whose Japan record is
-                # due (every ~3h) so a drifted node loses eligibility before it
-                # is relied on. Bounded per round; never blocks standby work.
-                self.region_census(epoch, current, started)
+                # Periodic census: Japan records whose 3h region re-check or
+                # daily OpenAI re-check is due, so a drifted or newly blocked
+                # node loses eligibility before it is relied on. Bounded per
+                # round; never blocks standby work.
+                self.region_census(epoch, members, current, started)
 
                 with self.lock('ai-egress-recovery.lock', shared=True) as idle:
                     if not idle:

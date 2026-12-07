@@ -37,6 +37,11 @@ class FakeGuard(guard.Guard):
             return True
         return super().japan_eligible(node)
 
+    def usable(self, node):
+        if getattr(self, 'seed_all', False):
+            return True
+        return super().usable(node)
+
     def probe_region(self, node):
         if getattr(self, 'seed_all', False):
             return 'JP', True
@@ -62,7 +67,7 @@ class FakeGuard(guard.Guard):
     def log(self, *args, **kwargs):
         pass
 
-    def region_census(self, epoch, current, started):
+    def region_census(self, epoch, members, current, started):
         return None
 
 
@@ -98,6 +103,30 @@ class FakeRecovery(FakeGuard):
 
     def kick_scout(self):
         pass
+
+
+def censused(g, country, nodes):
+    """Give ``nodes`` a real region observation on guard ``g`` (provider AI-SUB-YKK).
+
+    Switches ``g`` off the seed_all shortcut so Japan eligibility, the first
+    census and Japan-preferred promotion all follow the real region table.
+    """
+    g.seed_all = False
+    g.provider_of = lambda node: 'AI-SUB-YKK'
+    for n in nodes:
+        g.observe_region(n, 'AI-SUB-YKK', country, True if country == 'JP' else None)
+
+
+def probe_patch(calls, country):
+    """Patch node_probe so every isolated probe reports ``country``.
+
+    Reachability is True for Japan and None otherwise (no request is sent
+    through a non-Japan egress); probed node names are appended to ``calls``.
+    """
+    def fake(provider, node):
+        calls.append(node)
+        return {'country': country, 'reachable': True if country == 'JP' else None}
+    return mock.patch('node_probe.probe_node', fake)
 
 
 class RegionGateTests(unittest.TestCase):
@@ -156,6 +185,23 @@ class RegionGateTests(unittest.TestCase):
         self.assertIsNone(table['unknown1'].last_valid_country)
         self.assertEqual(table['unknown1'].unknown_streak, 1)
 
+    def test_region_filter_requires_reachable_true_not_none(self):
+        # A non-Japan egress is never tested for reachability (None). Only an
+        # explicit True may promote, so None must not slip through the gate.
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        self.g.probes = {'jp1': {'country': 'JP', 'reachable': True},
+                         'hk1': {'country': 'HK', 'reachable': None},
+                         'unknown1': {'country': 'JP', 'reachable': None}}
+        events = []
+        self.g.log = lambda event, **fields: events.append((event, fields))
+        with mock.patch('node_probe.probe_node', self.fake_probe()):
+            out = self.g.region_filter(['jp1', 'hk1', 'unknown1'])
+        self.assertEqual(out, ['jp1'])
+        observed = {f['node']: f['reachable'] for e, f in events if e == 'region_observed'}
+        self.assertEqual(observed, {'jp1': True, 'hk1': None, 'unknown1': None})
+        # The region itself is still learned; only promotion was withheld.
+        self.assertEqual(self.g.regions()['unknown1'].last_valid_country, 'JP')
+
     def test_probe_errors_are_unknown_not_eligible(self):
         self.g.provider_of = lambda node: 'AI-SUB-YKK'
         def boom(provider, node):
@@ -193,9 +239,61 @@ class RegionGateTests(unittest.TestCase):
         self.assertEqual(self.g.switches, [])  # never left the original node
         self.assertIn(('no_japan_candidate', 'current'), self.g.statuses)
 
+    def test_japan_without_openai_layer_is_eligible_but_not_usable(self):
+        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP')  # region only, no OpenAI test
+        self.assertTrue(self.g.japan_eligible('jp1'))
+        self.assertFalse(self.g.usable('jp1'))
+        now = time.time()
+        rec = {'node': 'jp1', 'delay_ms': 10, 'started_at': now - 5, 'success_at': now}
+        self.assertEqual(self.g.ranked([rec], self.g.members, 'current'), [])
+        # A region-only re-observation (reachable=None) must not change the layer.
+        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP', None)
+        self.assertFalse(self.g.usable('jp1'))
+        # Applying the OpenAI layer makes it usable and records the schedule.
+        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP', True)
+        self.assertTrue(self.g.usable('jp1'))
+        self.assertEqual([d['node'] for d in self.g.ranked([rec], self.g.members, 'current')], ['jp1'])
+        self.assertFalse(self.g.openai_due('jp1'))
+        # Japan record is required for the OpenAI layer to matter.
+        self.g.observe_region('hk1', 'AI-SUB-YKK', 'HK', True)
+        self.assertFalse(self.g.usable('hk1'))
+        self.assertFalse(self.g.openai_due('hk1'))
+
+    def test_openai_false_is_recorded_and_ranked_rejects(self):
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        self.g.probes = {'jp1': {'country': 'JP', 'reachable': False}}
+        with mock.patch('node_probe.probe_node', self.fake_probe()):
+            self.assertEqual(self.g.region_filter(['jp1']), [])
+        rec = self.g.regions()['jp1']
+        self.assertEqual(rec.last_valid_country, 'JP')
+        self.assertIs(rec.openai_reachable, False)
+        self.assertTrue(self.g.japan_eligible('jp1'))
+        self.assertFalse(self.g.usable('jp1'))
+        now = time.time()
+        d = {'node': 'jp1', 'delay_ms': 10, 'started_at': now - 5, 'success_at': now}
+        self.assertEqual(self.g.ranked([d], self.g.members, 'current'), [])
+
+    def test_region_census_rechecks_daily_openai_layer(self):
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP', True)
+        self.assertFalse(self.g.openai_due('jp1'))
+        aged = dataclasses.replace(self.g.regions()['jp1'],
+                                   openai_checked_at=time.time() - 25 * 3600,
+                                   openai_next_check_at=time.time() - 3600)
+        self.g._regions = {'jp1': aged}
+        self.assertTrue(self.g.openai_due('jp1'))
+        self.assertFalse(self.g.region_due('jp1'))  # 3h region check not yet due
+        calls = []
+        self.g.probes = {'jp1': {'country': 'JP', 'reachable': True}}
+        real_census = guard.Guard.region_census  # FakeGuard stubs the census out
+        with mock.patch('node_probe.probe_node', lambda p, n: (calls.append(n) or self.g.probes[n])):
+            real_census(self.g, 'epoch', self.g.members, 'current', time.monotonic())
+        self.assertEqual(calls, ['jp1'])
+        self.assertFalse(self.g.openai_due('jp1'))
+
     def test_ranked_drops_standby_whose_region_lapsed(self):
         now = time.time()
-        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP')
+        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP', True)
         rec = {'node': 'jp1', 'delay_ms': 10, 'started_at': now - 5, 'success_at': now}
         self.assertEqual([d['node'] for d in self.g.ranked([rec], self.g.members, 'current')], ['jp1'])
         rec = self.g.regions()['jp1']
@@ -220,8 +318,160 @@ class RegionGateTests(unittest.TestCase):
         other = FakeGuard(self.tmp.name, {})
         self.assertTrue(other.japan_eligible('jp1'))
 
+    # ---- first census -------------------------------------------------------
+
+    def capture_log(self):
+        events = []
+        self.g.log = lambda event, **fields: events.append((event, fields))
+        return events
+
+    def run_census(self, probed):
+        """first_census under the mocked probe, with probe order in ``probed``."""
+        def fake(provider, node):
+            probed.append(node)
+            return self.g.probes[node]
+        with mock.patch('node_probe.probe_node', fake):
+            return self.g.first_census('epoch', self.g.members, 'current', time.monotonic())
+
+    def test_first_census_probes_all_unknown_without_budget(self):
+        self.g.members = ['current', 'jp1', 'jp2', 'u1', 'u2', 'u3', 'u4']
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        for n in ('jp1', 'jp2'):
+            self.g.observe_region(n, 'AI-SUB-YKK', 'JP')
+        self.g.probes = {'u1': {'country': 'JP', 'reachable': True},
+                         'u2': {'country': 'DE', 'reachable': None},
+                         'u3': {'country': 'JP', 'reachable': True},
+                         'u4': {'country': 'DE', 'reachable': None}}
+        events = self.capture_log()
+        probed = []
+        self.assertTrue(self.run_census(probed))
+        # Every unrecorded member is probed once, in pool order, in a single
+        # pass; members with a record are left alone.
+        self.assertEqual(probed, ['u1', 'u2', 'u3', 'u4'])
+        self.assertEqual({n for n in ('u1', 'u2', 'u3', 'u4') if self.g.japan_eligible(n)},
+                         {'u1', 'u3'})
+        self.assertTrue(all(self.g.regions().get(n) is not None for n in ('u1', 'u2', 'u3', 'u4')))
+        # Nothing is booked against the standby-replenishment budget.
+        self.assertFalse(guard.load(self.g.budget_path).get('background_attempts'))
+        self.assertEqual(events[0], ('first_census_started', {'total': 4}))
+        name, fields = events[-1]
+        self.assertEqual(name, 'first_census_ended')
+        self.assertEqual((fields['total'], fields['probed'], fields['japan'], fields['complete']),
+                         (4, 4, 2, True))
+
+    def test_first_census_skips_when_all_known(self):
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        for n in self.g.members:
+            self.g.observe_region(n, 'AI-SUB-YKK', 'JP')
+        # A due record is the periodic region census's job, not the first census'.
+        now = time.time()
+        aged = dataclasses.replace(self.g.regions()['jp2'], last_checked_at=now - 10,
+                                   last_japan_at=now - 10, next_check_at=now - 1)
+        self.g._regions['jp2'] = aged
+        self.assertTrue(self.g.region_due('jp2'))
+        events = self.capture_log()
+        probed = []
+        self.assertTrue(self.run_census(probed))
+        self.assertEqual(probed, [])
+        self.assertEqual(events, [])
+
+    def test_first_census_stops_on_context_change(self):
+        self.g.members = ['current', 'u0', 'u1', 'u2', 'u3']
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        self.g.probes = {n: {'country': 'JP', 'reachable': True} for n in self.g.members}
+        probed, events = [], []
+        def fake(provider, node):
+            probed.append(node)
+            return self.g.probes[node]
+
+        def context():
+            # The network changes while the first batch is being probed.
+            return ('epoch' if len(probed) < 2 else 'epoch-2'), self.g.members, 'current'
+        self.g.context = context
+        self.g.log = lambda event, **fields: events.append((event, fields))
+        with mock.patch('node_probe.probe_node', fake):
+            # Quiet stop: the next round resumes with what is still unrecorded.
+            self.assertFalse(self.g.first_census('epoch', self.g.members, 'current', time.monotonic()))
+        self.assertEqual(sorted(probed), ['u0', 'u1'])  # batches of BACKGROUND_CONCURRENCY
+        name, fields = events[-1]
+        self.assertEqual(name, 'first_census_ended')
+        self.assertEqual((fields['probed'], fields['complete']), (2, False))
+        self.assertTrue(all(self.g.regions().get(n) is None for n in ('u2', 'u3')))
+
+    def test_first_census_yields_to_foreground_recovery(self):
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        probed, events = [], []
+        def fake(provider, node):
+            probed.append(node)
+            return {'country': 'JP', 'reachable': True}
+        self.g.log = lambda event, **fields: events.append(event)
+        with self.g.lock('ai-egress-recovery.lock', blocking=True) as acquired:
+            self.assertTrue(acquired)
+            with mock.patch('node_probe.probe_node', fake):
+                self.assertFalse(self.g.first_census('epoch', self.g.members, 'current', time.monotonic()))
+        self.assertEqual(probed, [])
+        self.assertEqual(events, ['first_census_started', 'first_census_ended'])
+
+    # ---- standby replenishment over a known pool ----------------------------
+
+    def test_scout_prefers_japan_recorded_nodes_over_budget(self):
+        # A fresh pool: the census learns all regions in one round; the members
+        # found to be Japan become standbys without touching the slow budget.
+        self.g.members = ['current', 'jp1', 'u1', 'u2', 'u3', 'u4']
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP')
+        self.g.probes = {'jp1': {'country': 'JP', 'reachable': True},
+                         'u1': {'country': 'JP', 'reachable': True},
+                         'u2': {'country': 'JP', 'reachable': True},
+                         'u3': {'country': 'DE', 'reachable': None},
+                         'u4': {'country': 'DE', 'reachable': None}}
+        probed, events = [], []
+        def fake(provider, node):
+            probed.append(node)
+            return self.g.probes[node]
+        self.g.log = lambda event, **fields: events.append(event)
+        with mock.patch('node_probe.probe_node', fake), \
+             mock.patch.object(guard.time, 'sleep', return_value=None):
+            self.g.scout(force=True)
+        self.assertEqual(events[0], 'first_census_started')
+        self.assertEqual(probed[:4], ['u1', 'u2', 'u3', 'u4'])  # census: two batches
+        self.assertEqual(probed[4:], ['jp1', 'u1'])  # Japan members confirmed first, then done
+        candidates = {x['node'] for x in guard.load(self.g.cache_path)['candidates']}
+        self.assertEqual(candidates, {'jp1', 'u1'})
+        self.assertFalse(guard.load(self.g.budget_path).get('background_attempts'))
+
+    def test_scout_falls_back_to_budget_for_the_shortfall(self):
+        # Only one Japan member is known: it is promoted freely, and the
+        # remaining slot is filled through the budget-limited slow path.
+        self.g.members = ['current', 'jp1', 'u1', 'u2', 'u3', 'u4']
+        self.g.provider_of = lambda node: 'AI-SUB-YKK'
+        self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP')
+        self.g.probes = {'jp1': {'country': 'JP', 'reachable': True}}
+        for n in ('u1', 'u2', 'u3', 'u4'):
+            self.g.probes[n] = {'country': 'DE', 'reachable': None}
+        probed = []
+        def fake(provider, node):
+            probed.append(node)
+            return self.g.probes[node]
+        with mock.patch('node_probe.probe_node', fake), \
+             mock.patch.object(guard.time, 'sleep', return_value=None):
+            self.g.scout(force=True)
+        self.assertEqual(probed[4:6], ['jp1', 'u1'])  # Japan first, then the shortfall
+        candidates = {x['node'] for x in guard.load(self.g.cache_path)['candidates']}
+        self.assertEqual(candidates, {'jp1'})
+        self.assertEqual(len(guard.load(self.g.budget_path)['background_attempts']), 4)
+
 
 class ScoutTests(unittest.TestCase):
+    """Standby maintenance.
+
+    With seed_all=True every member is assumed Japan-recorded, so these tests
+    exercise the standby machinery directly. The budget tests use ``censused()``
+    to model the slow path's remaining meaning: members recorded as non-Japan
+    are re-probed only through the rolling budget, while Japan-recorded members
+    are promoted without it and unrecorded ones belong to the first census.
+    """
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(self.tmp.cleanup)
@@ -318,18 +568,21 @@ class ScoutTests(unittest.TestCase):
         self.assertLess(len(self.g.calls), len(self.g.members) - 1)
 
     def test_failed_candidates_limited_and_rotate_next_round(self):
+        # Recorded non-Japan members only ever advance through the slow budget:
+        # four per rolling window, then a rotating four in the next one.
         self.g.members = ['current'] + [f'n{i}' for i in range(10)]
-        self.g.answers = {n: None for n in self.g.members}
-        clock = [10000.0]
-        with mock.patch.object(guard.time, 'time', side_effect=lambda: clock[0]):
+        clock = [time.time()]
+        probed = []
+        with mock.patch.object(guard.time, 'time', side_effect=lambda: clock[0]), \
+             probe_patch(probed, 'HK'):
+            censused(self.g, 'HK', self.g.members)  # recorded at the frozen clock
             self.scout()
-            first = set(self.g.calls)
-            self.assertEqual(first, {'n0', 'n1', 'n2', 'n3'})
+            self.assertEqual(set(probed), {'n0', 'n1', 'n2', 'n3'})
             self.scout()  # --force must not bypass the round or rolling budget
-            self.assertEqual(len(self.g.calls), 4)
+            self.assertEqual(len(probed), 4)
             clock[0] += guard.REFRESH
             self.scout()
-            self.assertEqual(set(self.g.calls[4:]), {'n4', 'n5', 'n6', 'n7'})
+            self.assertEqual(set(probed[4:]), {'n4', 'n5', 'n6', 'n7'})
 
     def test_standby_retest_no_more_than_once_per_interval(self):
         self.seed(['a', 'b'])
@@ -345,11 +598,15 @@ class ScoutTests(unittest.TestCase):
 
     def test_preempted_dispatch_does_not_refund_reserved_budget(self):
         self.g.members = ['current'] + [f'n{i}' for i in range(10)]
+        censused(self.g, 'HK', self.g.members)
         def preempt(*args, **kwargs):
             raise guard.ContextChanged('preempted')
             yield
-        with mock.patch.object(self.g, 'coarse_candidates', side_effect=preempt):
+        probed = []
+        with probe_patch(probed, 'JP'), \
+             mock.patch.object(self.g, 'coarse_candidates', side_effect=preempt):
             self.scout()
+        self.assertEqual(set(probed), {'n0', 'n1'})
         self.assertEqual(len(guard.load(self.g.budget_path)['background_attempts']), 2)
         self.scout()
         self.assertEqual(self.g.calls, [])
@@ -357,13 +614,17 @@ class ScoutTests(unittest.TestCase):
     def test_context_change_and_new_guard_cannot_bypass_budget(self):
         self.g.members = ['current'] + [f'n{i}' for i in range(10)]
         self.g.answers = {n: None for n in self.g.members}
-        self.scout()
-        other = FakeGuard(self.tmp.name, self.g.answers)
-        other.members = self.g.members
-        other.context = lambda: ('new-epoch', other.members, 'current')
-        with mock.patch.object(guard.time, 'sleep', return_value=None):
-            other.scout(force=True)
+        censused(self.g, 'HK', self.g.members)
+        probed = []
+        with probe_patch(probed, 'JP'):
+            self.scout()
+            other = FakeGuard(self.tmp.name, self.g.answers)
+            other.members = self.g.members
+            other.context = lambda: ('new-epoch', other.members, 'current')
+            with mock.patch.object(guard.time, 'sleep', return_value=None):
+                other.scout(force=True)
         self.assertEqual(len(self.g.calls), 4)
+        self.assertEqual(set(probed), {'n0', 'n1', 'n2', 'n3'})
         self.assertEqual(other.calls, [])
 
     def test_rolling_budget_survives_round_deadline_and_future_timestamps(self):
@@ -397,13 +658,17 @@ class ScoutTests(unittest.TestCase):
         others = [FakeGuard(self.tmp.name, self.g.answers) for _ in range(4)]
         for other in others:
             other.members = self.g.members
-        with mock.patch.object(guard.time, 'sleep', return_value=None):
+            censused(other, 'HK', other.members)
+        probed = []
+        with probe_patch(probed, 'JP'), \
+             mock.patch.object(guard.time, 'sleep', return_value=None):
             threads = [threading.Thread(target=x.scout, kwargs={'force': True}) for x in others]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
         self.assertEqual(sum(len(x.calls) for x in others), 4)
+        self.assertEqual(len(probed), 4)
 
     def test_recovery_tries_standbys_before_four_new_candidates(self):
         self.g = FakeRecovery(self.tmp.name)
@@ -430,11 +695,38 @@ class ScoutTests(unittest.TestCase):
         self.seed(['a', 'b'])
         self.g.answers = {'a': [None, None], 'b': [None, None],
                           'c': None, 'd': None, 'e': None}
-        self.scout()
+        # a/b are (failed) Japan standbys; c/d/e are recorded non-Japan, so
+        # replacing them is budget work. Retries of a/b are not.
+        censused(self.g, 'JP', ['a', 'b'])
+        censused(self.g, 'HK', ['c', 'd', 'e'])
+        probed = []
+        with probe_patch(probed, 'JP'):
+            self.scout()
         self.assertEqual(self.g.calls.count('a'), 2)
         self.assertEqual(self.g.calls.count('b'), 2)
         self.assertEqual(set(self.g.calls) - {'a', 'b'}, {'c', 'd', 'e'})
+        self.assertEqual(set(probed), {'c', 'd', 'e'})
         self.assertEqual(len(guard.load(self.g.budget_path)['background_attempts']), 3)
+
+    def test_japan_learned_by_budget_is_retried_without_budget_next_round(self):
+        # Once the slow budget has confirmed a member is Japan, replenishment
+        # re-tries that member freely; the budget is spent only on members that
+        # still lack a Japan record.
+        self.g.members = ['current'] + [f'n{i}' for i in range(6)]
+        self.g.answers = {n: None for n in self.g.members}
+        clock = [time.time()]
+        probed = []
+        with mock.patch.object(guard.time, 'time', side_effect=lambda: clock[0]), \
+             probe_patch(probed, 'JP'):
+            censused(self.g, 'HK', self.g.members)  # recorded at the frozen clock
+            self.scout()
+            self.assertEqual(set(probed), {'n0', 'n1', 'n2', 'n3'})
+            self.assertEqual(len(guard.load(self.g.budget_path)['background_attempts']), 4)
+            clock[0] += guard.REFRESH
+            self.scout()
+            self.assertEqual(set(probed[4:8]), {'n0', 'n1', 'n2', 'n3'})  # first, unbudgeted
+            self.assertEqual(set(probed[8:]), {'n4', 'n5'})  # the shortfall, budgeted
+            self.assertEqual(len(guard.load(self.g.budget_path)['background_attempts']), 2)
 
 
 if __name__ == '__main__':

@@ -360,7 +360,7 @@ def stop(process):
                 process.stdout.close()
 
 
-def run(node=None, region_only=False, provider_name=None, timeout=8):
+def run(node=None, region_only=False, provider_name=None, timeout=8, japan_only_openai=True):
     check_version()
     sock = production_socket()
     secret = os.environ.get('CLASH_API_SECRET', 'set-your-secret')
@@ -412,25 +412,32 @@ def run(node=None, region_only=False, provider_name=None, timeout=8):
                 region_error = 'region request failed'
             openai_status = None
             openai_error = None
-            if not region_only:
+            # Only a confirmed non-Japan egress skips the OpenAI request; an
+            # unknown region still gets it so reachability stays independent.
+            skip_openai = region_only or (japan_only_openai and country is not None and country != 'JP')
+            if not skip_openai:
                 try:
                     openai_status, _, _ = request_through_proxy(port, '/backend-api/me', timeout)
                 except ProbeError:
                     openai_error = 'OpenAI request failed'
             return {'country': country, 'region_error': region_error,
                     'openai_status': openai_status,
-                    'openai_reachable': openai_status in (200, 401) if not region_only else None,
+                    'openai_reachable': None if skip_openai else openai_status in (200, 401),
                     'openai_error': openai_error}
         finally:
             stop(process)
 
 
-def probe_node(provider_name, node_name, timeout=8):
+def probe_node(provider_name, node_name, timeout=8, japan_only_openai=True):
     """Probe an exact unique provider node; timeout is seconds per HTTP request.
 
     Returns independent country and reachability evidence; a reachable OpenAI
     endpoint does not imply a known country or healthy account/model/stream.
-    Startup has its own bound. A normal error returns a sanitized result.
+    japan_only_openai (default) sends the OpenAI request only for a Japanese or
+    unknown egress: a confirmed non-Japan egress is not tested and returns
+    reachable=None with reason 'non-japan egress'. Invalid arguments and failed
+    probes return reachable=False. Startup has its own bound. A normal error
+    returns a sanitized result.
     """
     failure = {'country': None, 'reachable': False, 'reason': 'probe failed',
                'openai_status': None, 'region_error': None, 'openai_error': None}
@@ -441,15 +448,19 @@ def probe_node(provider_name, node_name, timeout=8):
         failure['reason'] = 'invalid probe arguments'
         return failure
     try:
-        result = run(node_name, provider_name=provider_name, timeout=timeout)
+        result = run(node_name, provider_name=provider_name, timeout=timeout,
+                     japan_only_openai=japan_only_openai)
+        reachable = result['openai_reachable']
         reason = 'ok'
         if result['region_error']:
             reason = result['region_error']
         if result['openai_error']:
             reason = result['openai_error']
-        elif not result['openai_reachable']:
+        elif reachable is False:
             reason = 'unexpected OpenAI HTTP status'
-        return {'country': result['country'], 'reachable': result['openai_reachable'],
+        elif reachable is None and result['country'] not in (None, 'JP'):
+            reason = 'non-japan egress'
+        return {'country': result['country'], 'reachable': reachable,
                 'reason': reason, 'openai_status': result['openai_status'],
                 'region_error': result['region_error'], 'openai_error': result['openai_error']}
     except ProbeError as exc:

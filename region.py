@@ -5,6 +5,10 @@ Create one record per (provider, stable node key), and persist it if desired wit
 caller-supplied identities, not credentials, configuration or probe results.
 Times and TTLs are Unix seconds.  The 6-hour TTL is a *suggested default*, not
 a confirmed user preference; callers can pass another TTL explicitly.
+
+Each record has a second layer on top of the region observation: an OpenAI
+reachability verdict (``apply_openai`` / ``openai_due``) rechecked daily.
+``is_usable`` requires both layers, a fresh Japan result and a reachable verdict.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ JAPAN_RECHECK = 3 * 60 * 60
 NON_JAPAN_RECHECK = 24 * 60 * 60
 UNKNOWN_BACKOFF_INITIAL = 15 * 60
 UNKNOWN_BACKOFF_MAX = 3 * 60 * 60
+OPENAI_RECHECK = 24 * 60 * 60
 # ISO 3166-1 alpha-2 assigned codes; unknown/reserved codes cannot count as
 # valid non-Japan observations. Update this set when ISO assignments change.
 _COUNTRIES = frozenset("""
@@ -40,6 +45,8 @@ class RegionRecord:
 
     ``last_valid_country`` is the last successful observation, not the latest
     attempt. An unknown attempt preserves it and the last Japan timestamp.
+    The ``openai_*`` fields are the second layer: the last OpenAI reachability
+    verdict (None when never probed), when it was checked and when to recheck.
     """
 
     provider: str
@@ -50,6 +57,9 @@ class RegionRecord:
     non_japan_streak: int = 0
     unknown_streak: int = 0
     next_check_at: float | None = None
+    openai_reachable: bool | None = None
+    openai_checked_at: float | None = None
+    openai_next_check_at: float | None = None
 
 
 def _number(value, name):
@@ -82,7 +92,8 @@ def _validate(record, now):
         value = getattr(record, name)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"{name} must be a non-negative integer")
-    for name in ("last_checked_at", "last_japan_at", "next_check_at"):
+    for name in ("last_checked_at", "last_japan_at", "next_check_at",
+                 "openai_checked_at", "openai_next_check_at"):
         value = getattr(record, name)
         if value is not None:
             _number(value, name)
@@ -92,7 +103,10 @@ def _validate(record, now):
     if checked is None:
         if (record.last_valid_country is not None or japan is not None
                 or record.non_japan_streak or record.unknown_streak
-                or record.next_check_at is not None):
+                or record.next_check_at is not None
+                or record.openai_reachable is not None
+                or record.openai_checked_at is not None
+                or record.openai_next_check_at is not None):
             raise ValueError("unobserved record contains observation state")
         return
     if checked > now or (japan is not None and japan > checked):
@@ -112,6 +126,20 @@ def _validate(record, now):
         raise ValueError("last observation must be valid or unknown")
     if not record.unknown_streak and country == "JP" and japan != checked:
         raise ValueError("latest Japan observation timestamp is inconsistent")
+    reachable, openai_checked = record.openai_reachable, record.openai_checked_at
+    openai_next = record.openai_next_check_at
+    if reachable is not None and not isinstance(reachable, bool):
+        raise ValueError("openai_reachable must be True, False or None")
+    if (reachable is None) != (openai_checked is None):
+        raise ValueError("openai_reachable and openai_checked_at must be set together")
+    if openai_checked is None:
+        if openai_next is not None:
+            raise ValueError("openai_next_check_at requires an OpenAI observation")
+        return
+    if openai_checked > now:
+        raise ValueError("record contains a future or out-of-order observation")
+    if openai_next is None or openai_next <= openai_checked:
+        raise ValueError("OpenAI observation must have a later openai_next_check_at")
 
 
 def _next_check(now, delay):
@@ -174,3 +202,43 @@ def due(record, now):
     """
     _validate(record, now)
     return record.next_check_at is None or now >= record.next_check_at
+
+
+def apply_openai(record, reachable, now):
+    """Return a new record with the OpenAI reachability ``reachable`` at ``now``.
+
+    ``reachable`` is the caller's verdict for its OpenAI probe and must be a real
+    bool; 1, 0, strings and None are rejected. The verdict is rechecked after
+    ``OPENAI_RECHECK`` seconds and no region field is touched. Raises ValueError
+    for malformed data or invalid times, and for a record without a region
+    observation, which could not carry OpenAI state consistently.
+    """
+    _validate(record, now)
+    if not isinstance(reachable, bool):
+        raise ValueError("reachable must be a bool")
+    if record.last_checked_at is None:
+        raise ValueError("unobserved record contains observation state")
+    return replace(record, openai_reachable=reachable, openai_checked_at=now,
+                   openai_next_check_at=_next_check(now, OPENAI_RECHECK))
+
+
+def openai_due(record, now):
+    """Return whether the OpenAI reachability needs a recheck, boundary included.
+
+    Records without an OpenAI verdict are due immediately. Invalid data or
+    future observations raise ValueError, like ``due``.
+    """
+    _validate(record, now)
+    return record.openai_checked_at is None or now >= record.openai_next_check_at
+
+
+def is_usable(record, now, ttl=SUGGESTED_JAPAN_TTL):
+    """Whether the node is usable as a standby: Japan-eligible and OpenAI-reachable.
+
+    Both layers must hold at ``now``: ``is_japan_eligible`` with the same ``ttl``
+    and an ``openai_reachable`` verdict of True. A failed or missing verdict
+    disqualifies regardless of the region. Invalid data or TTLs raise ValueError.
+    """
+    _validate(record, now)
+    _number(ttl, "ttl")
+    return is_japan_eligible(record, now, ttl) and record.openai_reachable is True
