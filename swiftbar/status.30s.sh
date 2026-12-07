@@ -77,6 +77,7 @@ else
     healthy) G_STATE="🟢 出口探测通过（${REC_AGE}s 前；非模型生成验证）"; G_LEVEL=0 ;;
     network_unknown) G_STATE="🟡 基础网络待确认；保持原节点，等待恢复" ;;
     unavailable) G_STATE="🔴 本轮候选出口未通过探测；已恢复原节点，稍后复查"; G_LEVEL=3 ;;
+    no_japan_candidate) G_STATE="🔴 无具备有效日本出口记录的候选；保持原节点未切换"; G_LEVEL=3 ;;
     selection_changed) G_STATE="🟡 检测到外部切换；已停止干预，等待探测" ;;
     probe_failed) G_STATE="🟡 出口探测未通过（只读检查，未切节点）" ;;
     interrupted) G_STATE="🟡 上轮探测被中断，等待复查" ;;
