@@ -313,6 +313,26 @@ class RegionGateTests(unittest.TestCase):
             self.assertEqual(self.g.reserve_region_census(['jp1', 'jp2']), ['jp1'])
             self.assertEqual(self.g.reserve_region_census(['jp1', 'jp2']), ['jp2'])
 
+    def test_concurrent_region_writers_merge_and_discard_old_probe(self):
+        other = FakeGuard(self.tmp.name, {})
+        self.g.observe_region('jp1', 'p', 'JP', True)
+        other.regions()  # take a stale in-memory snapshot
+        self.g.observe_region('jp2', 'p', 'JP', True)
+        old_probe_started = time.time() - 1
+        self.g.observe_region('jp1', 'p', 'HK', None)
+        self.assertIsNone(other.observe_region('jp1', 'p', 'JP', True, old_probe_started))
+        other.observe_region('unknown1', 'p', 'JP', True)
+        reloaded = FakeGuard(self.tmp.name, {}).regions()
+        self.assertEqual(reloaded['jp1'].last_valid_country, 'HK')
+        self.assertEqual(reloaded['jp2'].last_valid_country, 'JP')
+        self.assertEqual(reloaded['unknown1'].last_valid_country, 'JP')
+
+    def test_probe_interrupt_is_not_swallowed(self):
+        self.g.provider_of = lambda node: 'p'
+        with mock.patch('node_probe.probe_node', side_effect=guard.Interrupted):
+            with self.assertRaises(guard.Interrupted):
+                self.g.probe_region('jp1')
+
     def test_region_persistence_survives_reload(self):
         self.g.observe_region('jp1', 'AI-SUB-YKK', 'JP')
         other = FakeGuard(self.tmp.name, {})
@@ -486,6 +506,46 @@ class ScoutTests(unittest.TestCase):
     def scout(self):
         with mock.patch.object(guard.time, 'sleep', return_value=None):
             self.g.scout(force=True)
+
+    def test_standby_region_drift_or_unknown_is_evicted_and_replaced(self):
+        self.seed(['a', 'b'])
+        censused(self.g, 'JP', self.g.members)
+        probes = []
+        def probe(node):
+            probes.append(node)
+            return {'a': ('HK', None), 'b': (None, False)}.get(node, ('JP', True))
+        self.g.probe_region = probe
+        self.scout()
+        candidates = {x['node'] for x in guard.load(self.g.cache_path)['candidates']}
+        self.assertEqual(candidates, {'c', 'd'})
+        self.assertEqual(probes[:2], ['a', 'b'])
+        self.assertNotIn('a', self.g.calls)
+        self.assertNotIn('b', self.g.calls)
+
+    def test_recovery_revalidates_standbys_without_switch_on_failure(self):
+        self.g = FakeRecovery(self.tmp.name)
+        self.seed(['n0', 'n1'])
+        probes = []
+        def probe(node):
+            probes.append(node)
+            return {'n0': ('HK', None), 'n1': ('JP', False)}.get(node, (None, False))
+        self.g.probe_region = probe
+        with mock.patch.object(guard.time, 'sleep', return_value=None):
+            self.g.check()
+        self.assertEqual(probes[:2], ['n0', 'n1'])
+        self.assertEqual(self.g.switches, [])
+
+    def test_manual_switch_during_isolated_probe_stops_recovery(self):
+        self.g = FakeRecovery(self.tmp.name)
+        self.seed(['n0', 'n1'])
+        def probe(node):
+            self.g.live = 'manual'
+            return 'JP', True
+        self.g.probe_region = probe
+        with mock.patch.object(guard.time, 'sleep', return_value=None):
+            self.g.check()
+        self.assertEqual(self.g.switches, [])
+        self.assertIn(('selection_changed', 'manual'), self.g.statuses)
 
     def test_full_standby_set_only_rechecks_standbys(self):
         self.seed(['a', 'b'])
@@ -705,7 +765,7 @@ class ScoutTests(unittest.TestCase):
         self.assertEqual(self.g.calls.count('a'), 2)
         self.assertEqual(self.g.calls.count('b'), 2)
         self.assertEqual(set(self.g.calls) - {'a', 'b'}, {'c', 'd', 'e'})
-        self.assertEqual(set(probed), {'c', 'd', 'e'})
+        self.assertEqual(set(probed), {'a', 'b', 'c', 'd', 'e'})  # standbys also isolated
         self.assertEqual(len(guard.load(self.g.budget_path)['background_attempts']), 3)
 
     def test_japan_learned_by_budget_is_retried_without_budget_next_round(self):

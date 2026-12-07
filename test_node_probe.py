@@ -1,4 +1,5 @@
 import collections
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -144,6 +145,32 @@ print(p.stdout.readline().decode().strip(),flush=True)
 
 
 class PublicInterfaceTests(unittest.TestCase):
+    def test_guard_signal_interrupt_crosses_real_probe_node(self):
+        spec = importlib.util.spec_from_file_location('guard_interrupt_test',
+                                                     Path(__file__).parent / 'ai-egress-guard.py')
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        previous = signal.getsignal(signal.SIGTERM)
+        def interrupt(signum, frame):
+            raise guard.Interrupted()
+        def interrupted_run(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail('signal handler did not run')
+        try:
+            signal.signal(signal.SIGTERM, interrupt)
+            with tempfile.TemporaryDirectory() as home, mock.patch.object(p, 'run', side_effect=interrupted_run):
+                g = guard.Guard(home)
+                g.provider_of = lambda node: 'provider'
+                with self.assertRaises(guard.Interrupted):
+                    g.probe_region('node')
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def test_native_probe_interruption_not_converted_to_failure(self):
+        with mock.patch.object(p, 'run', side_effect=p.Interrupted):
+            with self.assertRaises(p.Interrupted):
+                p.probe_node('provider', 'node')
+
     def test_success_keeps_country_and_reachability_independent(self):
         value = {'country': None, 'region_error': 'unrecognized trace response',
                  'openai_status': 401, 'openai_reachable': True, 'openai_error': None}
@@ -216,7 +243,7 @@ class RunTests(unittest.TestCase):
     TRACE_UNKNOWN = (200, {}, b'<html>challenge</html>')
     OPENAI_401 = (401, {}, b'')
 
-    def run_isolated(self, responses, **kwargs):
+    def run_isolated(self, responses, stop_mock=None, **kwargs):
         """Drive run() through a fully mocked isolated core.
 
         responses feeds request_through_proxy in call order (trace, then OpenAI).
@@ -239,9 +266,16 @@ class RunTests(unittest.TestCase):
                  mock.patch.object(p, 'start_supervised', return_value=(fake, 123)), \
                  mock.patch.object(p, 'wait_ready', return_value={'now': 'n', 'all': ['n']}), \
                  mock.patch.object(p, 'request_through_proxy', side_effect=responses) as request, \
-                 mock.patch.object(p, 'stop') as stop:
+                 mock.patch.object(p, 'stop', new=stop_mock or mock.Mock()) as stop:
                 result = p.run('n', **kwargs)
         return result, request, stop, fake
+
+    def test_interruption_stops_isolated_core(self):
+        stop = mock.Mock()
+        with self.assertRaises(p.Interrupted):
+            self.run_isolated([p.Interrupted()], stop_mock=stop)
+        stop.assert_called_once()
+        self.assertEqual(stop.call_args.args[0].pid, 123)
 
     def test_region_failure_does_not_skip_openai_and_cleanup_runs(self):
         result, request, stop, fake = self.run_isolated([p.ProbeError(), self.OPENAI_401])

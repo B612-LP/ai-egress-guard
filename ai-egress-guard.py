@@ -66,7 +66,8 @@ class ContextChanged(Exception):
     pass
 
 
-class Interrupted(Exception):
+class Interrupted(BaseException):
+    # Signal cancellation must cross broad Exception handlers in probe libraries.
     pass
 
 
@@ -267,7 +268,7 @@ class Guard:
     def save_regions(self):
         atomic(self.region_path, {n: dataclasses.asdict(r) for n, r in self.regions().items()})
 
-    def observe_region(self, node, provider, country_or_none, reachable=None):
+    def observe_region(self, node, provider, country_or_none, reachable=None, started_at=None):
         """Record one observation for node; returns the updated record.
 
         ``reachable`` is the second-layer evidence: True/False when the OpenAI
@@ -275,25 +276,31 @@ class Guard:
         (non-Japan egress, region unknown, or a region-only probe). Only a real
         bool is applied; None leaves any earlier OpenAI result untouched.
         """
-        now = time.time()
-        table = self.regions()
-        record = table.get(node) or region.RegionRecord(provider or 'unknown', node)
-        if provider and record.provider != provider:
-            record = region.RegionRecord(provider, node)
-        try:
-            updated = region.apply_observation(record, country_or_none, now)
-        except ValueError:
-            # Stale/corrupt state: rebuild from this observation only.
-            updated = region.apply_observation(region.RegionRecord(provider or 'unknown', node),
-                                               country_or_none, now)
-        if reachable is not None:
+        # Serialize read/merge/write across processes, not the network probe.
+        # A probe begun before a committed observation cannot overwrite it.
+        with self.lock('ai-egress-regions.lock', blocking=True):
+            self._regions = None
+            now = time.time()
+            table = self.regions()
+            record = table.get(node) or region.RegionRecord(provider or 'unknown', node)
+            if started_at is not None and record.last_checked_at is not None and record.last_checked_at > started_at:
+                return None
+            if provider and record.provider != provider:
+                record = region.RegionRecord(provider, node)
             try:
-                updated = region.apply_openai(updated, bool(reachable), now)
+                updated = region.apply_observation(record, country_or_none, now)
             except ValueError:
-                self.log('openai_observation_rejected', node=node, reachable=reachable)
-        table[node] = updated
-        self.save_regions()
-        return updated
+                # Stale/corrupt state: rebuild from this observation only.
+                updated = region.apply_observation(region.RegionRecord(provider or 'unknown', node),
+                                                   country_or_none, now)
+            if reachable is not None:
+                try:
+                    updated = region.apply_openai(updated, bool(reachable), now)
+                except ValueError:
+                    self.log('openai_observation_rejected', node=node, reachable=reachable)
+            table[node] = updated
+            self.save_regions()
+            return updated
 
     def japan_eligible(self, node):
         """First layer only: a fresh Japan region record, regardless of OpenAI."""
@@ -330,6 +337,8 @@ class Guard:
         try:
             import node_probe
             result = node_probe.probe_node(provider, node)
+        except Interrupted:
+            raise
         except Exception as e:  # probe must never crash the scout
             self.log('region_probe_error', node=node, error=type(e).__name__)
             return None, False
@@ -338,7 +347,7 @@ class Guard:
         reachable = result.get('reachable')
         # Keep "not tested" (None) distinct from "tested and failed" (False);
         # only an explicit True may promote a node.
-        reachable = None if reachable is None else bool(reachable)
+        reachable = reachable if isinstance(reachable, bool) else None
         return (country.upper() if country else None), reachable
 
     def region_filter(self, nodes):
@@ -350,10 +359,11 @@ class Guard:
         """
         eligible = []
         for node in nodes:
+            started_at = time.time()
             country, reachable = self.probe_region(node)
-            self.observe_region(node, self.provider_of(node), country, reachable)
+            updated = self.observe_region(node, self.provider_of(node), country, reachable, started_at)
             self.log('region_observed', node=node, country=country, reachable=reachable)
-            if country == 'JP' and reachable is True and self.usable(node):
+            if updated is not None and country == 'JP' and reachable is True and self.usable(node):
                 eligible.append(node)
         return eligible
 
@@ -420,12 +430,11 @@ class Guard:
             live_epoch, _, live_current = self.context()
             if live_epoch != epoch or live_current != current:
                 return
+            probe_started = time.time()
             country, reachable = self.probe_region(node)
-            self.observe_region(node, self.provider_of(node), country, reachable)
+            self.observe_region(node, self.provider_of(node), country, reachable, probe_started)
             self.log('region_census', node=node, country=country, reachable=reachable,
                      duration_s=round(time.monotonic()-started, 3))
-        if budget:
-            self.save_regions()
 
     def reserve_region_census(self, due):
         """At most CENSUS_LIMIT re-observations per scout round, rotating."""
@@ -746,6 +755,17 @@ class Guard:
         tried.add(node)
         if not self.base_network_ok():
             raise ContextChanged('Base network unavailable during recovery')
+        self.check_selection()
+        probe_started = time.time()
+        country, reachable = self.probe_region(node)
+        # Isolation may take seconds; never commit its result or switch after a
+        # manual selection or network/subscription change during the probe.
+        self.check_selection()
+        updated = self.observe_region(node, self.provider_of(node), country, reachable, probe_started)
+        self.log('candidate_region_verified', node=node, country=country, reachable=reachable, source=source)
+        if updated is None or country != 'JP' or reachable is not True or not self.usable(node):
+            self.invalidate(node)
+            return False
         self.log('candidate_verifying', node=node, delay_ms=delay_ms, source=source)
         self.switch(node)
         verification_started = time.monotonic()
@@ -965,10 +985,36 @@ class Guard:
                                                                 c['failed_at'])) == 2 else 'insufficient'
                     self.cache_update(epoch, change, background=True)
 
-                # Recheck only the current standbys, and confirm failures before
-                # evicting them. No replacement scan until these checks finish.
+                # Every retained standby gets a fresh isolated region and OpenAI
+                # probe each round; unknown is a failure even if old JP evidence
+                # remains valid in the historical region table.
                 if first:
-                    results = batch(first)
+                    verified, rejected = [], []
+                    for node in first:
+                        with self.lock('ai-egress-recovery.lock', shared=True) as idle:
+                            if not idle:
+                                raise ContextChanged('Recovery preempted scout')
+                            live_epoch, _, live_current = self.context()
+                            if live_epoch != epoch or live_current != current:
+                                raise ContextChanged('Scout selection changed')
+                        probe_started = time.time()
+                        country, reachable = self.probe_region(node)
+                        with self.lock('ai-egress-recovery.lock', shared=True) as idle:
+                            if not idle:
+                                raise ContextChanged('Recovery preempted scout')
+                            live_epoch, _, live_current = self.context()
+                            if live_epoch != epoch or live_current != current:
+                                raise ContextChanged('Scout selection changed')
+                            updated = self.observe_region(node, self.provider_of(node), country, reachable, probe_started)
+                        self.log('standby_region_verified', node=node, country=country, reachable=reachable)
+                        if updated is not None and country == 'JP' and reachable is True and self.usable(node):
+                            verified.append(node)
+                        else:
+                            rejected.append(dict(node=node, delay_ms=None, started_at=probe_started,
+                                                 success_at=time.time()))
+                    if rejected:
+                        publish(rejected)
+                    results = batch(verified) if verified else []
                     failed = [r['node'] for r in results if r['delay_ms'] is None]
                     if failed:
                         time.sleep(STANDBY_RETRY_DELAY)

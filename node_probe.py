@@ -42,7 +42,7 @@ class ProbeError(Exception):
     pass
 
 
-class Interrupted(Exception):
+class Interrupted(BaseException):
     pass
 
 
