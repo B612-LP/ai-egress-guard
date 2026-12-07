@@ -437,7 +437,7 @@ def probe_node(provider_name, node_name, timeout=8):
     if (not isinstance(provider_name, str) or not provider_name or
             not isinstance(node_name, str) or not node_name or
             isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or
-            not math.isfinite(timeout) or not 1 <= timeout <= 30):
+            not 1 <= timeout <= 30 or not math.isfinite(timeout)):
         failure['reason'] = 'invalid probe arguments'
         return failure
     try:

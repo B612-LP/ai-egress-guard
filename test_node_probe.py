@@ -157,7 +157,8 @@ class PublicInterfaceTests(unittest.TestCase):
     def test_invalid_arguments_do_not_run(self):
         with mock.patch.object(p, 'run') as run:
             for provider, node, timeout in [('', 'n', 5), ('p', '', 5), ('p', 'n', 0),
-                                            ('p', 'n', float('nan')), ('p', 'n', True)]:
+                                            ('p', 'n', float('nan')), ('p', 'n', True),
+                                            ('p', 'n', 10**1000)]:
                 self.assertFalse(p.probe_node(provider, node, timeout)['reachable'])
             run.assert_not_called()
 
