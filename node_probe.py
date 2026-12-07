@@ -264,7 +264,7 @@ def request_through_proxy(port, path, timeout=8):
         conn.close()
 
 
-def parse_country(status, body):
+def parse_trace(status, body):
     if status != 200:
         return None
     try:
@@ -279,7 +279,16 @@ def parse_country(status, body):
     if fields.get('h') != ['chatgpt.com'] or len(fields.get('loc', [])) != 1:
         return None
     country = fields['loc'][0]
-    return country if re.fullmatch(r'[A-Z]{2}', country) and country not in {'XX', 'ZZ'} else None
+    if not (re.fullmatch(r'[A-Z]{2}', country) and country not in {'XX', 'ZZ'}):
+        return None
+    colos = fields.get('colo', [])
+    colo = colos[0] if len(colos) == 1 and re.fullmatch(r'[A-Z]{3}', colos[0]) else None
+    return country, colo
+
+
+def parse_country(code, body):
+    parsed = parse_trace(code, body)
+    return None if parsed is None else parsed[0]
 
 
 def check_version():
@@ -402,10 +411,13 @@ def run(node=None, region_only=False, provider_name=None, timeout=8, japan_only_
             if selected_provider != latest_provider or collections.Counter(expected_names) != collections.Counter(latest):
                 raise ProbeError('live provider changed before probe')
             country = None
+            colo = None
             region_error = None
             try:
                 code, _, body = request_through_proxy(port, '/cdn-cgi/trace', timeout)
-                country = parse_country(code, body)
+                parsed = parse_trace(code, body)
+                country = None if parsed is None else parsed[0]
+                colo = None if parsed is None else parsed[1]
                 if country is None:
                     region_error = 'unrecognized trace response'
             except ProbeError:
@@ -420,7 +432,7 @@ def run(node=None, region_only=False, provider_name=None, timeout=8, japan_only_
                     openai_status, _, _ = request_through_proxy(port, '/backend-api/me', timeout)
                 except ProbeError:
                     openai_error = 'OpenAI request failed'
-            return {'country': country, 'region_error': region_error,
+            return {'country': country, 'colo': colo, 'region_error': region_error,
                     'openai_status': openai_status,
                     'openai_reachable': None if skip_openai else openai_status in (200, 401),
                     'openai_error': openai_error}
