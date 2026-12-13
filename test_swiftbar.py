@@ -1,0 +1,95 @@
+"""Render the SwiftBar menu offline. No actions, system settings or live sockets."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+PLUGIN = Path(__file__).parent / 'swiftbar' / 'status.30s.sh'
+STUBS = r'''
+ls() { echo /mock/socket; }
+curl() { printf '%s' "$GROUP"; }
+pmset() { printf "Now drawing from 'Battery Power'\nBattery 78%%\nSleepDisabled 1\n"; }
+'''
+
+
+class MenuTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.state = self.home / '.dsh/state'
+        self.state.mkdir(parents=True)
+        (self.home / '.local/state').mkdir(parents=True)
+        daemon = self.home / '.local/bin/dsh-awake-daemon'
+        daemon.parent.mkdir()
+        daemon.write_text('#!/bin/sh\necho lid=open\n')
+        daemon.chmod(0o700)
+        self.now = int(time.time())
+        self.node = '[Test] 🇯🇵 Japan 01'
+        self.record = dict(version=1, node=self.node, status='healthy',
+                           checked_at=self.now, success_at=self.now)
+
+    def render(self):
+        (self.state / 'ai-egress.json').write_text(json.dumps(self.record))
+        group = dict(now=self.node, all=[self.node, 'B', 'C'])
+        result = subprocess.run(['/bin/bash'], text=True, check=True, capture_output=True,
+                                env=dict(PATH=os.environ['PATH'], HOME=str(self.home),
+                                         GROUP=json.dumps(group), LC_ALL='en_US.UTF-8'),
+                                input=STUBS + PLUGIN.read_text().replace('/usr/bin/pmset', 'pmset'))
+        self.assertEqual(result.stderr, '')
+        return result.stdout
+
+    def test_compact_menu_and_actions(self):
+        rows = [dict(node=name, success_at=self.now) for name in (self.node, 'B', 'B', 'C', 'other')]
+        rows[3]['success_at'] -= 601
+        (self.state / 'ai-egress-standbys.json').write_text(json.dumps(dict(version=3, candidates=rows)))
+        menu = self.render()
+        self.assertTrue(menu.startswith('🟢\n'))
+        self.assertIn('当前节点\t🇯🇵 Japan 01 |', menu)
+        self.assertIn('备用节点\t1 个 |', menu)
+        self.assertIn('电池供电\t78%', menu)
+        self.assertNotIn('最近动作', menu)
+        self.assertEqual(menu.count('--合盖'), 4)
+        self.assertEqual(menu.count('bash=/usr/bin/tail'), 3)
+        self.assertIn('/awake param1=toggle ', menu)
+        self.assertIn('/awake param1=lid param2=toggle ', menu)
+        self.assertIn('/ai-egress-guard.sh terminal=false refresh=true', menu)
+        self.assertIn('--刷新面板 | refresh=true', menu)
+
+    def test_long_node_cannot_expand_or_add_menu_commands(self):
+        self.node = '日本' * 80 + '07|v123'
+        menu = self.render()
+        self.assertIn('…07 |', menu)
+        self.assertIn('tooltip="' + self.node.replace('|', '｜') + '"', menu)
+        self.assertTrue(menu.startswith('🟡\n'))
+        self.node = 'x|bash=bad\n--oops\t" bash=bad \\n'
+        line, = [s for s in self.render().splitlines() if s.startswith('当前节点')]
+        self.assertEqual(line.count('|'), 1)
+        self.assertEqual(line.count('"'), 2)
+        self.assertNotIn('\\', line)
+
+    def test_health_requires_fresh_record_for_exact_node(self):
+        self.record['node'] = '[Other] 🇯🇵 Japan 01'
+        self.assertIn('已换节点', self.render())
+        self.record.update(node=self.node, checked_at=self.now - 181)
+        self.assertIn('等待探测', self.render())
+        self.record.clear()
+        self.assertTrue(self.render().startswith('🟡\n'))
+        self.node = ''
+        self.assertTrue(self.render().startswith('⚪️\n'))
+
+    def test_alerts_take_priority_over_paused_switches(self):
+        (self.home / '.local/state/lid-dim.off').touch()
+        menu = self.render()
+        self.assertTrue(menu.startswith('🌗\n'))
+        self.assertIn('--合盖熄屏 | checked=false', menu)
+        (self.home / '.local/state/dsh-keepawake.off').touch()
+        self.assertTrue(self.render().startswith('💤\n'))
+        for status, icon in [('unavailable', '🔴'), ('restore_failed', '🔴'),
+                             ('control_error', '⚪️'), ('scanning', '🟡')]:
+            self.record['status'] = status
+            self.assertTrue(self.render().startswith(icon + '\n'), status)

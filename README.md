@@ -48,7 +48,7 @@ DSH / ChatGPT App 的 GPT 请求
 | `ai-egress-guard.sh` | 稳定入口壳（launchd / SwiftBar / 手动都调它） |
 | `launchd/com.b612.ai-egress-guard.plist` | 30s 一轮巡检（跑完即退，无常驻内存） |
 | `launchd/com.b612.ai-egress-scout.plist` | 60s 一轮后台待命侦察（维护备胎与地区表） |
-| `swiftbar/status.30s.sh` | 菜单栏面板：健康时只显示 🟢，异常变 🔴/🟡/⚪️/💤 等，点开看详情、开关与日志 |
+| `swiftbar/status.30s.sh` | 紧凑菜单：打开时刷新，悬停查看完整节点名。「查看日志」分三类，「更多设置」含合盖开关和面板刷新。按住 ⌥ 点图标可显示 SwiftBar 管理项。 |
 | `install.sh` | 一键部署 |
 
 ## 安装
