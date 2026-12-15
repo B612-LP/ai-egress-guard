@@ -43,7 +43,7 @@ CH="Authorization: Bearer ${CLASH_API_SECRET:-set-your-secret}"
 GROUP_JSON=""
 if [ -n "$SOCK" ]; then
   GROUP_JSON=$(curl -q -fs --connect-timeout 1 -m 1 --noproxy '*' --unix-socket "$SOCK" \
-    -H "$CH" "http://localhost/proxies/AI-AUTO")
+    -H "$CH" "http://localhost/proxies/OPENAI-JP")
 fi
 
 # 用完整原名匹配探测记录；仅展示时去掉供应商和版本。fd 3 传入本地组信息。
@@ -80,19 +80,20 @@ def node_labels(node):
     return short, full
 
 
-def standby_count(cache, group, now):
-    # 仅展示侦察缓存里仍新鲜的备用候选数（守护 TTL 600s），不代表模型可用。
+def standby_count(cache, group, allowed, now):
+    # 仅统计有效热备。每 15 分钟刷新，缓存有效期 30 分钟。
     rows = cache.get('candidates')
     members = group.get('all')
-    if cache.get('version') != 3 or not isinstance(rows, list) or not isinstance(members, list):
+    if not allowed or cache.get('version') != 4 or not isinstance(rows, list) or not isinstance(members, list):
         return '—'
     nodes = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
         name, at = row.get('node'), row.get('success_at')
-        if (isinstance(name, str) and name in members and name != group.get('now')
-                and type(at) in (int, float) and 0 <= now - at < 600):
+        if (isinstance(name, str) and name in allowed and name in members
+                and name not in ('', 'REJECT', group.get('now'))
+                and type(at) in (int, float) and 0 <= now - at < 1800):
             nodes.add(name)
     return f'{len(nodes)} 个'
 
@@ -106,15 +107,23 @@ checked, success = d.get('checked_at'), d.get('success_at')
 kind, age = 'stale', '—'
 if not isinstance(cur, str) or not cur.strip():
     kind, cur = 'offline', ''
-elif (d.get('version') == 1 and isinstance(d.get('node'), str)
-      and type(checked) is int and checked > 0 and 0 <= int(now) - checked <= 180
-      and type(success) is int and success >= 0 and isinstance(d.get('status'), str)):
+elif (d.get('version') == 4 and isinstance(d.get('node'), str)
+      and type(checked) in (int, float) and checked > 0 and 0 <= now - checked <= 180
+      and type(success) in (int, float) and 0 <= success <= now and isinstance(d.get('status'), str)):
     kind = d['status'] if re.fullmatch('[a-z_]+', d['status']) else 'unknown'
     if d['node'] == cur:
-        age = f'{int(now) - checked} 秒前'
-    elif kind not in ('scanning', 'restore_failed', 'control_error'):
+        age = f'{int(now - checked)} 秒前'
+    elif kind not in ('scanning', 'control_error'):
         kind = 'changed'
-count = standby_count(load(root / 'ai-egress-standbys.json'), group, now) if cur else '—'
+# 以控制器实时的阻断状态为准，即使守护心跳过期也不显示为健康。
+allowed = load(root / 'ai-egress-jp.json')
+if cur == 'REJECT':
+    kind = 'blocked'
+elif kind == 'blocked':
+    kind = 'changed'
+elif kind == 'healthy' and cur not in allowed:
+    kind = 'unapproved'
+count = standby_count(load(root / 'ai-egress-standbys.json'), group, allowed, now) if cur else '—'
 print(kind, age, count, *node_labels(cur), sep='\t')
 PY
 )
@@ -129,10 +138,8 @@ case "$KIND" in
     [ "$LID_ON" = true ] && [ "$LID" = closed ] && TITLE="⚫" ;;
   offline) G_STATE="Clash 未连接"; TITLE="⚪️" ;;
   control_error) G_STATE="控制接口异常"; TITLE="⚪️" ;;
-  restore_failed) G_STATE="节点恢复失败"; TITLE="🔴" ;;
-  unavailable) G_STATE="出口不可用"; TITLE="🔴" ;;
-  no_japan_candidate) G_STATE="无日本候选"; TITLE="🔴" ;;
-  network_unknown) G_STATE="网络待确认" ;;
+  unapproved) G_STATE="未获准出口"; TITLE="🔴" ;;
+  blocked) G_STATE="已阻断"; TITLE="🔴" ;;
   scanning) G_STATE="复查中" ;;
   selection_changed|changed) G_STATE="已换节点" ;;
   probe_failed) G_STATE="探测未通过" ;;
@@ -146,7 +153,7 @@ status_row() {
   local color
   case "$2" in
     已开启|正常) color='#248A3D,#30D158' ;;
-    节点恢复失败|出口不可用|无日本候选) color='#D70015,#FF453A' ;;
+    已阻断|未获准出口) color='#D70015,#FF453A' ;;
     已暂停|已关闭|已熄屏|Clash*|控制接口异常) color='#8E8E93' ;;
     *) color='#C77600,#FFB340' ;;
   esac
@@ -162,8 +169,8 @@ row "$SRC" "${PCT:-—}"
 echo "---"
 echo "GPT 出口 | size=11"
 row "当前节点" "${NODE:-—}" "symbolize=false emojize=false tooltip=\"$FULL_NODE\""
-status_row "出口探测" "$G_STATE" 'tooltip="仅检查出口可达性，不验证模型生成"'
-row "备用节点" "${COUNT:-—}" 'tooltip="近期通过侦察的缓存候选"'
+status_row "出口探测" "$G_STATE" 'tooltip="检查日本出口与 OpenAI 可达性，不验证模型生成"'
+row "备用节点" "${COUNT:-—}" 'tooltip="热备每 15 分钟复查，30 分钟过期；切换前再次验证"'
 row "上次探测" "${AGE:-—}"
 echo "---"
 echo ":waveform.path.ecg:  立即探测 | bash=$HOME/.dsh/bin/ai-egress-guard.sh terminal=false refresh=true tooltip=\"运行一轮守护，故障时可能切换出口\""

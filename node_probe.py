@@ -34,7 +34,7 @@ except ImportError:
 HOME = Path.home()
 CLASH_DIR = HOME / 'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev'
 MIHOMO = '/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo'
-GROUP = 'AI-AUTO'
+GROUP = 'OPENAI-JP'
 GROUP_TEST = '__isolated_probe__'
 MAX_BODY = 16384
 TRAFFIC_LEDGER = HOME / '.dsh/state/ai-egress-traffic-live.jsonl'
@@ -553,7 +553,7 @@ def probe_node(provider_name, node_name, timeout=8, japan_only_openai=True):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Probe a provider node without changing production selection')
-    parser.add_argument('--node', help='exact globally unique provider node name; defaults to AI-AUTO current node')
+    parser.add_argument('--node', help='exact globally unique provider node name; defaults to OPENAI-JP current node')
     parser.add_argument('--region-only', action='store_true', help='send only the trace request')
     args = parser.parse_args(argv)
     def interrupt(_signum, _frame):

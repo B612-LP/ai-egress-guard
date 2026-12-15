@@ -9,8 +9,7 @@ SWIFTBAR="$HOME/Library/Application Support/SwiftBar/Plugins"
 
 install -d -m 755 "$BIN" "$LA" "$SWIFTBAR"
 install -m 755 "$SRC/ai-egress-guard.py" "$BIN/ai-egress-guard.py"
-# Helper modules imported by the guard at runtime (region census / isolated probe).
-install -m 644 "$SRC/region.py" "$BIN/region.py"
+# Candidates are validated in isolation; there is no global region census.
 install -m 644 "$SRC/node_probe.py" "$BIN/node_probe.py"
 install -m 755 "$SRC/traffic_report.py" "$BIN/ai-egress-traffic-report.py"
 install -m 755 "$SRC/ai-egress-guard.sh" "$BIN/ai-egress-guard.sh"

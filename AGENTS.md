@@ -1,95 +1,49 @@
-# ai-egress-guard — 给 AI Agent 的使用说明
+# ai-egress-guard — 给 AI Agent 的操作契约
 
-你（AI Agent）被要求用这个工具帮用户解决「ChatGPT / Codex 上不去、转圈、报 403、换节点也不知道哪个能用」这类问题。
-本文件是**操作契约**：照着做，别自己发明探测逻辑。
+用于排查 ChatGPT / Codex 出口异常。核心为 `ai-egress-guard.py`，稳定入口为 `ai-egress-guard.sh`。优先使用已有状态和探针，不自行发明带凭据的探测逻辑。
 
-> 2026-11-03 起核心重写为 Python（`ai-egress-guard.py`，纯标准库，约 660 行）；`ai-egress-guard.sh` 只是稳定入口壳。
-> 旧版 bash 实现见 git 历史首个提交（`git show 4b239f9:ai-egress-guard.sh`）。
+## 0. 保护原则
 
-## 0. 一句话
+仅守护经过 Clash 分流到 `OPENAI-JP` 的请求。组内只有 `REJECT` 和通过 `use` 引用、按完整名称精确过滤的已批准日本节点。候选必须与本机白名单中的 provider 匹配。健康主力不换；故障优先跨订阅，切前隔离验证；无合格线路选择 `REJECT`，继续尝试恢复，不能回退原节点碰运气。
 
-每 10 秒一轮：**探当前出口（只认 HTTP 401/200）→ 坏了先对候选逐个粗筛（不切组）→ 只对粗筛通过者短暂切组真探**，成了就留在那个节点；全挂就恢复起始节点并进入 120s 冷静期。另有 60s 一轮的后台待命侦察（维护备用候选缓存）。状态写进独立 JSON，供菜单栏 / 其它脚本读取。
+生产巡检使用匿名地区和端点探针；热备维护不切生产组。地区依据 `chatgpt.com/cdn-cgi/trace` 返回的 `loc=JP`，端点依据 `chatgpt.com/backend-api/me` 匿名 HTTP 401/200。**通过只说明采样时的地区和端点可达性**，不代表账号、模型、长流一定可用，也不能保证上游出口之后不变。
 
-**它验证的只是「出口可达性」**（HTTP 401/200），不等同于模型可用、账号没限流、长流不断。别把它当健康检查的万能答案。
+## 1. 先确认前提
 
-## 1. 先确认前提（缺一不可）
+优先读 `~/.dsh/state/ai-egress.json`，核对 `checked_at` 和 `success_at`，不要用文件 mtime 判断新鲜度。需要核实路由时只读检查：
 
-```sh
-# a. Clash Verge / mihomo 在跑，且控制接口 socket 存在
-ls /var/folders/*/*/T/verge-mihomo.sock
+- Clash Verge / mihomo 已运行，控制接口 Unix 套接字可达，混合代理为 `http://127.0.0.1:7897`。控制器密钥通过 `CLASH_API_SECRET` 提供，不回显、不提交。
+- 使用规则模式，`chatgpt.com`、`openai.com`、`oaistatic.com`、`oaiusercontent.com` 四条域名后缀规则优先命中 `OPENAI-JP`，其他服务保持原路由。
+- `~/.dsh/state/ai-egress-jp.json` 是必需的本机 JSON 对象，格式为 `{"完整节点名":"provider 名"}`。检查节点与订阅归属、组成员和 `REJECT`；禁止把私有映射、订阅链接或连接配置贴进对话或提交仓库。
 
-# b. 混合代理端口通
-curl -sS -m 3 -x http://127.0.0.1:7897 -o /dev/null -w '%{http_code}\n' https://chatgpt.com/backend-api/me
+前提不满足先报告，别继续切组。没有 Clash 或应用绕过代理时，本工具不能提供整机保护。
 
-# c. 代理组名对得上（默认 AI-AUTO）
-curl -sS --noproxy '*' --unix-socket "$(ls /var/folders/*/*/T/verge-mihomo.sock | head -1)" \
-  -H "Authorization: Bearer ${CLASH_API_SECRET:-set-your-secret}" \
-  http://localhost/proxies | python3 -c 'import json,sys;print([k for k in json.load(sys.stdin)["proxies"] if "AUTO" in k.upper()][:20])'
-```
-
-任一项不满足 → 先报给用户，别继续。**不要**自己改用户的 Clash 配置、不要重启 Clash、不要替用户选节点。
-
-## 2. 两条命令就够
+## 2. 入口
 
 ```sh
-# 只读巡检：不切组、不改选择，只报结论（排查时先用这个）
+# 不切组的巡检；会更新本地状态，之后核对状态文件
 bash ~/.dsh/bin/ai-egress-guard.sh --check-only
-cat ~/.dsh/state/ai-egress.json
 
-# 完整守护（可切组）：用户明确说「帮我切/救一下 GPT」才用
+# 完整守护可能切组或阻断；只有用户明确要求恢复且已告知影响时才用
 bash ~/.dsh/bin/ai-egress-guard.sh
 ```
 
-launchd 已在常态运行（`com.b612.ai-egress-guard` 10s 一轮、`com.b612.ai-egress-scout` 60s 一轮），所以多数时候**直接读状态文件即可**，不必手动跑。
+`com.b612.ai-egress-guard` 负责生产巡检和恢复，`com.b612.ai-egress-scout` 负责热备。通常无须手动启动；不能只看退出码。部署和验收见 `README.md`，修改源码后须部署并检查两个 LaunchAgent 和新一轮状态。
 
-## 3. 读状态，别读日志
+## 3. 读状态，别靠日志猜
 
-状态文件 `~/.dsh/state/ai-egress.json`（字段：`version` / `status` / `node` / `checked_at` / `success_at`）：
+- `healthy`：报告当前节点和检查时间。若用户仍遇到断流、超时或 403，区分长连接、服务端、账号和额度问题，不因短探针正常就断言网络正常。
+- `probe_failed`：巡检未通过，不能只凭此判断是地区、服务端还是网络故障。
+- `scanning`：正在恢复，不重复启动。没有合格候选时核对组的实际选择是否为 `REJECT`，不要仅凭错误状态宣称已阻断。
+- `control_error`：核对套接字、控制器认证、组和本地映射。控制接口失败时不能确认切换或阻断生效。
+- `selection_changed`、旧版 `restore_failed`、中断或未知异常：停止自动操作，报告原始状态及已核实的事实，不反复重跑。
 
-| status | 含义 | 你该做什么 |
-|---|---|---|
-| `healthy` | 当前出口探测通过 | 报告 node 名，结束。别再说「梯子坏了」 |
-| `network_unknown` | 基础网络都不通，**没动节点** | 查 WiFi/校园网/热点，别怪 Clash |
-| `scanning` | 正在扫描 | 等 30s 再读一次 |
-| `unavailable` | 候选全没通过，已恢复原节点，120s 冷静期 | 等 `checked_at + 120` 之后再看；不要立刻重跑刷它 |
-| `probe_failed` | `--check-only` 模式下探测失败 | 说明出口确实不通，可建议用户跑完整模式 |
-| `control_error` | Clash 控制接口异常 | 查 socket 路径 / `CLASH_API_SECRET`，别猜 |
-| `selection_changed` | 用户手动换过节点 | **停手**，尊重用户选择 |
-| `restore_failed` | 想回滚但失败 | 明确告警，让用户手动看 Clash 面板 |
-| `interrupted` | 被中断 | 同上，重跑一次即可 |
+`~/.dsh/state/ai-egress-standbys.json` 是热备缓存，不是授权依据。常态 1 主力、2 热备、4 冷备；热备尽量每家一个，一家不可用时可由另一家补足。约每 900 秒刷新，缓存有效 1800 秒；冷备按需验证，不做全池普查。无论缓存多新，切换前仍须验证。事件日志 `~/Library/Logs/ai-egress-guard.log` 只用于必要的脱敏排查。
 
-`success_at` 是最近一次 healthy 的时间戳；`checked_at` 是本轮时间。**判断新鲜度用这两个字段，不要用文件 mtime。**
+## 4. 硬约束
 
-备用候选缓存：`~/.dsh/state/ai-egress-standbys.json`（侦察产出，含粗筛延迟），可作为「接下来该试谁」的参考。后台最多维护两个备胎，定时复测现有备胎，失败复测确认、不足才分批补选；优先另一订阅，找够即停。订阅归属由 `~/.dsh/state/ai-egress-subscriptions.json` 显式映射节点名到订阅 ID，未知时不猜。后台不切换健康出口；粗筛通过不代表账号可用。
-
-## 4. 常见对话怎么答
-
-- 「我 GPT 用不了了」→ 读状态文件（或 `--check-only`）→ `healthy` 就是出口好，问题在账号/模型/额度，别甩锅网络。
-- 「帮我换个节点救一下」→ 完整模式跑一遍，把状态文件的 `status` + `node` 念给用户。
-- 「哪个节点能用」→ 跑完整模式，它只会在真正通过探测时切，切完就停在能用的节点上。
-- 没有 Clash（纯裸网）→ 这个工具不适用，直说。
-
-## 5. 硬约束
-
-1. **只读优先**：不确定时先读状态文件或跑 `--check-only`，任何切组行为都要有用户意图依据。
-2. **不改用户配置**：只通过 Clash 的 `/proxies/<group>` PUT 切组，绝不写 `config.yaml`、不重启进程、不动 TUN。
-3. **不并发跑**：脚本自带 fcntl 锁，重复启动会直接退出；别绕过。
-4. `selection_changed` / `restore_failed` 出现时**停止自动操作**并把原文状态转述给用户。
-5. 节点名对不上时只报错，不要猜名字、不要用 `DIRECT` 兜底。
-
-## 6. 配置速查
-
-控制器密钥使用环境变量，订阅归属使用上面的本地 JSON 文件；其余是 `ai-egress-guard.py` 顶部常量（改常量 = 改代码，改完 launchd 下轮自动生效）：
-
-| 项 | 值 | 说明 |
-|---|---|---|
-| `CLASH_API_SECRET`（环境变量） | `set-your-secret`（占位默认值） | Clash 外部控制器密钥，**部署时必须改** |
-| `GROUP` | `AI-AUTO` | 要守护的 Clash 代理组 |
-| `URL` | `https://chatgpt.com/backend-api/me` | 出口探针（401/200 都算通） |
-| `PROXY` | `http://127.0.0.1:7897` | 混合代理端口 |
-| `TTL` / `REFRESH` / `COOLDOWN` | 120 / 60 / 120 | 健康保鲜 / 后台刷新 / 全挂冷静期（秒） |
-| `BACKGROUND_CONCURRENCY` / `RECOVERY_CONCURRENCY` | 2 / 6 | 侦察 / 恢复扫描并发 |
-| 状态文件 | `~/.dsh/state/ai-egress.json` | 只读消费 |
-| 日志 | `~/Library/Logs/ai-egress-guard.log` | 仅人看 |
-
-退出码恒为 0（守护脚本不该让 launchd 反复报警），**结论一律看状态文件**。
+1. **只读优先**。询问“哪个节点能用”不等于授权切换。切组、热加载或故障注入可能中断在途请求，先告知并确认用户意图；优先离线模拟。
+2. **常规排障不改用户配置**。守护只通过 Clash 的 `/proxies/OPENAI-JP` PUT 选组内目标，不写 `config.yaml`、不重启 Clash、不动 TUN 或系统防火墙。
+3. **不并发跑**。尊重脚本的 fcntl 锁，不绕过；不要抢回外部变更的选择。
+4. **不扩大授权**。节点名、订阅归属对不上时只报告，不猜、不自动放行新增节点；禁止用 `DIRECT`、其他地区或通用组兜底。
+5. **不读取账号凭据**。不以真实账号请求做网络健康检查，不把敏感配置写入测试、日志或版本库。
