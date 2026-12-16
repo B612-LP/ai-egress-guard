@@ -118,7 +118,7 @@ elif (d.get('version') == 4 and isinstance(d.get('node'), str)
 # 以控制器实时的阻断状态为准，即使守护心跳过期也不显示为健康。
 allowed = load(root / 'ai-egress-jp.json')
 if cur == 'REJECT':
-    kind = 'blocked'
+    kind = 'offline_blocked' if kind == 'local_offline' else 'blocked'
 elif kind == 'blocked':
     kind = 'changed'
 elif kind == 'healthy' and cur not in allowed:
@@ -139,6 +139,8 @@ case "$KIND" in
   offline) G_STATE="Clash 未连接"; TITLE="⚪️" ;;
   control_error) G_STATE="控制接口异常"; TITLE="⚪️" ;;
   unapproved) G_STATE="未获准出口"; TITLE="🔴" ;;
+  local_offline) G_STATE="本机断网" ;;
+  offline_blocked) G_STATE="本机断网，已阻断"; TITLE="🔴" ;;
   blocked) G_STATE="已阻断"; TITLE="🔴" ;;
   scanning) G_STATE="复查中" ;;
   selection_changed|changed) G_STATE="已换节点" ;;

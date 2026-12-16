@@ -346,7 +346,7 @@ def check_version():
     try:
         r = subprocess.run([MIHOMO, '-v'], stdin=subprocess.DEVNULL, capture_output=True,
                            timeout=3, text=True)
-        if r.returncode or not re.search(r'\bv1\.19\.33\b', r.stdout):
+        if r.returncode or not re.search(r'\bv1\.19\.(?:33|35)(?=\s|$)', r.stdout):
             raise ProbeError('unsupported mihomo version')
     except (OSError, subprocess.TimeoutExpired):
         raise ProbeError('mihomo binary unavailable') from None

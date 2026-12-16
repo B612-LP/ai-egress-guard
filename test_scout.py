@@ -128,6 +128,7 @@ class JapanTests(unittest.TestCase):
         self.current = self.a
         self.changes, self.closed, self.calls = [], [], []
         self.g.api = self.api
+        self.g.local_offline = mock.Mock(return_value=False)
         self.g.probe = mock.Mock(return_value=True)
         self.g.trace = mock.Mock(return_value='JP')
         self.outcomes = {}
@@ -175,6 +176,58 @@ class JapanTests(unittest.TestCase):
             self.assertNotIn('-H', args)
             self.assertEqual(args[-1], 'https://chatgpt.com/cdn-cgi/trace')
         self.assertNotIn('loc=', (self.g.root/'ai-egress-traffic-live.jsonl').read_text())
+
+    def test_local_reachability_needs_explicit_offline_evidence(self):
+        down = '   REACH : flags 0x00000000 (Not Reachable)\n'
+        up = '   REACH : flags 0x00000002 (Reachable)\n'
+        for rc, text, offline in [(0, down*2, True), (0, 'No network information\n', True),
+                                  (0, up+down, False), (0, down+up, False), (0, down, False),
+                                  (1, down*2, False), (0, '', False)]:
+            self.g.run = mock.Mock(return_value=subprocess.CompletedProcess([], rc, text, ''))
+            self.assertEqual(guard.Guard.local_offline(self.g), offline)
+
+    def test_offline_scout_and_check_only_do_not_switch_or_probe(self):
+        self.g.local_offline.return_value = True
+        self.g.scout(force=True)
+        self.g.check(readonly=True)
+        self.assertEqual(self.state()['status'], 'local_offline')
+        self.assertEqual(self.changes+self.closed+self.calls, [])
+        self.g.trace.assert_not_called()
+
+    def test_monitor_waits_unlocked_and_revalidates_after_reconnect(self):
+        self.g.local_offline.return_value = True
+        def wake():
+            with self.g.lock('ai-egress.lock') as free:
+                self.assertTrue(free)
+            self.assertEqual(self.current, 'REJECT')
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.state()['status'], 'local_offline')
+            self.g.local_offline.return_value = False
+        self.g.wait_network_change = wake
+        self.outcomes[self.a] = ('US', True)
+        self.g.monitor()
+        self.assertEqual(self.calls, [self.a, self.b])
+        self.assertEqual(self.changes, ['REJECT', self.b])
+        self.g.probe.assert_called_once()
+        self.assertEqual(self.state()['status'], 'healthy')
+
+    def test_offline_clears_previous_cooldown(self):
+        self.current = self.g.expected = 'REJECT'
+        self.g.record('blocked', retry_at=time.time()+110)
+        self.g.local_offline.return_value = True
+        self.g.check()
+        self.assertNotIn('retry_at', self.state())
+        self.g.local_offline.return_value = False
+        self.g.check()
+        self.assertEqual(self.state()['status'], 'healthy')
+
+    def test_disconnect_mid_recovery_stops_scanning(self):
+        self.current = 'REJECT'
+        self.g.local_offline.side_effect = [False, False, True]
+        self.outcomes[self.a] = (None, False)
+        self.assertEqual(self.g.check(), 'local_offline')
+        self.assertEqual(self.calls, [self.a])
+        self.assertEqual(self.current, 'REJECT')
 
     def test_healthy_primary_sticky_no_discovery(self):
         self.current = self.y

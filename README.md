@@ -27,6 +27,12 @@ macOS 上的 OpenAI 日本出口守护。对经过 Clash 规则分流的 ChatGPT
 
 恢复时优先考虑跨订阅热备，再按需检查其他白名单节点。切换前用 `node_probe.py` 启动短命的隔离 mihomo，通过指定订阅和节点重新核验，不拿缓存直接放行，也不把生产组轮流切到候选上试错。无合格线路时不恢复未验证的原节点，不走 `DIRECT` 或通用代理组。正常状态下不做全订阅地区普查、不维护探索预算。
 
+## 本机断网与恢复
+
+`scutil --nwi` 明确无网络或 IPv4、IPv6 均不可达时，完整巡检保持 `REJECT`，记录 `local_offline` 并清除节点重试冷却，暂停生产探测和候选扫描；热备也暂停。菜单仅在实时组为 `REJECT` 时显示“本机断网，已阻断”。`--check-only` 不切组、不等待。系统状态未知时沿用正常探测，不把有路由等同于互联网可用。
+
+仅 launchd 使用 `monitor`：离线时释放锁，等待 macOS 网络变化通知，每 30 秒兜底复查。网络恢复即重新验证候选，绝不直接放行；有网络但无合格节点时仍按 120 秒冷却重试。
+
 ## 安装与验收
 
 前置：macOS、Clash Verge（mihomo、Unix 控制套接字、本机混合端口 7897）、Python 3、PyYAML、lsof。SwiftBar 仅用于菜单栏。脚本入口为 `ai-egress-guard.sh`，核心为 `ai-egress-guard.py`。

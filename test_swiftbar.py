@@ -75,6 +75,13 @@ class MenuTests(unittest.TestCase):
             self.assertTrue(menu.startswith('🔴\n'))
             self.assertIn('已阻断', menu)
 
+    def test_local_offline_only_claims_block_with_live_reject(self):
+        self.record['status'] = 'local_offline'
+        self.assertIn('本机断网', self.render())
+        self.assertNotIn('已阻断', self.render())
+        self.node = self.record['node'] = 'REJECT'
+        self.assertIn('本机断网，已阻断', self.render())
+
     def test_blocked_requires_live_reject(self):
         self.record['status'] = 'blocked'
         self.assertNotIn('已阻断', self.render())

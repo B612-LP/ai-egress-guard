@@ -193,6 +193,33 @@ class Guard:
             return node_probe.parse_country(200, body.encode())
         return None
 
+    def local_offline(self):
+        # Consult both stacks, not just Wi-Fi. Unknown formats/errors must not
+        # suppress recovery. This is not evidence of Internet or JP access.
+        r = self.run(['/usr/sbin/scutil', '--nwi'], 2)
+        if r.returncode:
+            return False
+        flags = re.findall(r'^\s*REACH : flags (0x[0-9a-fA-F]+)\b', r.stdout, re.M)
+        return (r.stdout.strip() == 'No network information' or
+                (len(flags) == 2 and all(int(f, 16) == 0 for f in flags)))
+
+    def wait_network_change(self):
+        # Only launchd waits. No guard lock held. A missed notification or
+        # unavailable notifyd must not stall recovery or cause a spin loop.
+        try:
+            event = subprocess.run(['/usr/bin/notifyutil', '-1', 'com.apple.system.config.network_change'],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            if event.returncode:
+                time.sleep(5)
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            time.sleep(5)
+
+    def monitor(self):
+        while self.check() == 'local_offline':
+            self.wait_network_change()
+
     def production_ok(self):
         for attempt in range(2):
             country = self.trace()
@@ -333,6 +360,8 @@ class Guard:
                         source = self.members[n]
                         if n in tried or (not fill and source in used):
                             continue
+                        if self.local_offline():
+                            return
                         tried.add(n)
                         if self.verified(n):
                             chosen.append(dict(node=n, provider=source, success_at=time.time()))
@@ -395,6 +424,10 @@ class Guard:
         nodes = list(dict.fromkeys(warm + list(self.members)))
         nodes.sort(key=lambda n: (n not in warm, self.members[n] == self.provider_of(origin)))
         for n in nodes:
+            if self.local_offline():
+                self.assert_selection()
+                self.record('local_offline')
+                return 'local_offline'
             if n == origin or not self.verified(n) or not self.select(n):
                 continue
             if self.production_ok():
@@ -404,6 +437,9 @@ class Guard:
                 return
             self.block()
         self.assert_selection()
+        if self.local_offline():
+            self.record('local_offline')
+            return 'local_offline'
         self.record('blocked', retry_at=time.time()+COOLDOWN)
 
     def check(self, readonly=False):
@@ -413,6 +449,13 @@ class Guard:
             try:
                 group = self.group()
                 self.expected = origin = group['now']
+                if self.local_offline():
+                    if not readonly:
+                        self.block()
+                    self.assert_selection()
+                    # Replacing the state also discards any old retry_at.
+                    self.record('local_offline')
+                    return 'local_offline'
                 self.members = self.inventory(group)
                 if origin in self.members and self.production_ok():
                     self.assert_selection()
@@ -426,7 +469,7 @@ class Guard:
                         self.record('blocked', retry_at=load(self.state_path).get('retry_at', 0))
                     return
                 self.block()
-                self.recover(origin)
+                return self.recover(origin)
             except SelectionChanged:
                 self.record('selection_changed')
             except (ControlError, node_probe.ProbeError, Interrupted) as exc:
@@ -440,7 +483,7 @@ class Guard:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['check', 'scout'], nargs='?', default='check')
+    parser.add_argument('mode', choices=['check', 'scout', 'monitor'], nargs='?', default='check')
     parser.add_argument('--check-only', action='store_true')
     parser.add_argument('--force', action='store_true', help='Refresh scout immediately (never selects nodes)')
     args = parser.parse_args()
@@ -451,6 +494,8 @@ def main():
     guard = Guard()
     if args.mode == 'scout':
         guard.scout(force=args.force)
+    elif args.mode == 'monitor' and not args.check_only:
+        guard.monitor()
     else:
         guard.check(readonly=args.check_only)
 

@@ -24,6 +24,18 @@ class IsolatedLedgerTestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
 
+class VersionTests(unittest.TestCase):
+    def test_only_verified_releases(self):
+        for version in ('1.19.33', '1.19.35', '1.19.350', '1.19.35-dev', '1.20.0'):
+            r = subprocess.CompletedProcess([], 0, f'Mihomo Meta v{version} darwin arm64')
+            with mock.patch.object(p.subprocess, 'run', return_value=r):
+                if version in ('1.19.33', '1.19.35'):
+                    p.check_version()
+                else:
+                    with self.assertRaises(p.ProbeError):
+                        p.check_version()
+
+
 class InventoryTests(IsolatedLedgerTestCase):
     def setUp(self):
         super().setUp()
