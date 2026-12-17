@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """GPT egress check + independent read-only standby scout. Standard library only."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import fcntl
 import glob
@@ -412,6 +413,28 @@ class Guard:
         if failed and failed.intersection(streams()):
             raise ControlError('Failed to close old OpenAI streams')
 
+    def recovery_candidates(self, origin, pool):
+        warm = [n for n in self.standbys(load(self.cache_path)) if n != origin]
+        own = self.provider_of(origin)
+        warm.sort(key=lambda n: self.members[n] == own)
+        # Workers only probe. Selection checks and all production I/O stay on
+        # the caller thread, including when the other probe is still running.
+        pending = {n: pool.submit(self.probe_region, n) for n in warm}
+        while pending:
+            wait(pending.values(), return_when=FIRST_COMPLETED)
+            first = next(iter(pending))
+            if (len(pending) == 2 and not pending[first].done()
+                    and self.members[first] != own and self.members[warm[1]] == own):
+                # Prefer a near-tie across providers, never a whole slow timeout.
+                wait([pending[first]], timeout=0.25)
+            n = next(n for n, job in pending.items() if job.done())
+            country, reachable = pending.pop(n).result()
+            self.assert_selection()
+            yield n, country == 'JP' and reachable is True
+        cold = [n for n in self.members if n != origin and n not in warm]
+        for n in sorted(cold, key=lambda n: self.members[n] == own):
+            yield n, None  # verify cold candidates lazily after the offline check
+
     def recover(self, origin):
         previous = load(self.state_path)
         retry = previous.get('retry_at')
@@ -420,22 +443,26 @@ class Guard:
             self.record('blocked', retry_at=retry)
             return
         self.record('scanning')
-        warm = self.standbys(load(self.cache_path))
-        nodes = list(dict.fromkeys(warm + list(self.members)))
-        nodes.sort(key=lambda n: (n not in warm, self.members[n] == self.provider_of(origin)))
-        for n in nodes:
-            if self.local_offline():
-                self.assert_selection()
-                self.record('local_offline')
-                return 'local_offline'
-            if n == origin or not self.verified(n) or not self.select(n):
-                continue
-            if self.production_ok():
-                self.assert_selection()
-                self.record('healthy')
-                self.log('recovered', node=n)
-                return
-            self.block()
+        if self.local_offline():
+            self.assert_selection()
+            self.record('local_offline')
+            return 'local_offline'
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for n, valid in self.recovery_candidates(origin, pool):
+                if self.local_offline():
+                    self.assert_selection()
+                    self.record('local_offline')
+                    return 'local_offline'
+                if valid is None:
+                    valid = self.verified(n)
+                if not valid or not self.select(n):
+                    continue
+                if self.production_ok():
+                    self.assert_selection()
+                    self.record('healthy')
+                    self.log('recovered', node=n)
+                    return
+                self.block()
         self.assert_selection()
         if self.local_offline():
             self.record('local_offline')

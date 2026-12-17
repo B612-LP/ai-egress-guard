@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import threading
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
@@ -223,7 +224,7 @@ class JapanTests(unittest.TestCase):
 
     def test_disconnect_mid_recovery_stops_scanning(self):
         self.current = 'REJECT'
-        self.g.local_offline.side_effect = [False, False, True]
+        self.g.local_offline.side_effect = [False, False, False, True]
         self.outcomes[self.a] = (None, False)
         self.assertEqual(self.g.check(), 'local_offline')
         self.assertEqual(self.calls, [self.a])
@@ -267,9 +268,50 @@ class JapanTests(unittest.TestCase):
         self.g.check()
         self.assertEqual(self.changes, ['REJECT', self.x])
         self.assertEqual(self.closed, ['connections/old'])
-        self.assertEqual(self.calls, [self.x])
+        self.assertCountEqual(self.calls, [self.x, self.b])
         self.assertEqual(self.state()['status'], 'healthy')
         self.g.probe.assert_called_once()
+
+    def test_parallel_warm_reuses_result_after_production_failure(self):
+        self.g.scout()
+        self.calls.clear()
+        barrier = threading.Barrier(2, timeout=2)
+        def concurrent(n):
+            barrier.wait()
+            return self.isolated(n)
+        self.g.probe_region = concurrent
+        self.g.trace.side_effect = ['US', None, None, 'JP']
+        self.g.check()
+        self.assertCountEqual(self.calls, [self.x, self.b])
+        self.assertEqual(self.changes, ['REJECT', self.x, 'REJECT', self.b])
+        self.assertEqual(self.state()['status'], 'healthy')
+
+    def test_slow_cross_provider_does_not_delay_ready_promotion(self):
+        self.g.scout()
+        promoted = threading.Event()
+        def slow(n):
+            if n == self.x:
+                self.assertTrue(promoted.wait(2))
+            return self.isolated(n)
+        def trace():
+            self.assertIs(threading.current_thread(), threading.main_thread())
+            if self.current == self.a:
+                return 'US'
+            self.assertEqual(self.current, self.b)
+            promoted.set()
+            return 'JP'
+        self.g.probe_region = slow
+        self.g.trace.side_effect = trace
+        self.g.check()
+        self.assertEqual(self.changes, ['REJECT', self.b])
+        self.assertEqual(self.state()['status'], 'healthy')
+
+    def test_offline_after_warm_probe_prevents_promotion(self):
+        self.g.scout()
+        self.g.trace.return_value = 'US'
+        self.g.local_offline.side_effect = [False, False, True]
+        self.assertEqual(self.g.check(), 'local_offline')
+        self.assertEqual(self.changes, ['REJECT'])
 
     def test_unknown_retries_first(self):
         self.g.trace.side_effect = [None, 'JP']
@@ -289,7 +331,8 @@ class JapanTests(unittest.TestCase):
         self.outcomes = {self.x: (None, True), self.b: ('JP', False)}
         self.g.trace.side_effect = ['US', 'US', 'JP']
         self.g.check()
-        self.assertEqual(self.calls, [self.x, self.b, self.y, self.c])
+        self.assertCountEqual(self.calls[:2], [self.x, self.b])
+        self.assertEqual(self.calls[2:], [self.y, self.c])
         self.assertEqual(self.changes, ['REJECT', self.y, 'REJECT', self.c])
         self.assertEqual(self.state()['node'], self.c)
 
