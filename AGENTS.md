@@ -4,9 +4,9 @@
 
 ## 0. 保护原则
 
-仅守护经过 Clash 分流到 `OPENAI-JP` 的请求。组内只有 `REJECT` 和通过 `use` 引用、按完整名称精确过滤的已批准日本节点。候选必须与本机白名单中的 provider 匹配。健康主力不换；故障优先跨订阅，切前隔离验证；无合格线路选择 `REJECT`，继续尝试恢复，不能回退原节点碰运气。
+仅守护经过 Clash 分流到 `OPENAI-JP` 的请求。组内只有 `REJECT` 和通过 `use` 引用、按完整名称精确过滤的已批准日本节点。候选必须与本机白名单中的 provider 匹配。健康主力不换；故障确认且本机有网后并行隔离验证，首条合格者接管并生产复核；无合格线路选择 `REJECT`，继续尝试恢复，不能回退原节点碰运气。
 
-生产巡检使用匿名地区和端点探针；热备维护不切生产组。地区依据 `chatgpt.com/cdn-cgi/trace` 返回的 `loc=JP`，端点依据 `chatgpt.com/backend-api/me` 匿名 HTTP 401/200。**通过只说明采样时的地区和端点可达性**，不代表账号、模型、长流一定可用，也不能保证上游出口之后不变。
+生产巡检使用匿名地区和端点探针；事件只唤醒巡检，不直接切组。地区依据 `chatgpt.com/cdn-cgi/trace` 返回的 `loc=JP`，端点依据 `chatgpt.com/backend-api/me` 匿名 HTTP 401/200。**通过只说明采样时的地区和端点可达性**，不代表账号、模型、长流一定可用，也不能保证上游出口之后不变。
 
 ## 1. 先确认前提
 
@@ -28,7 +28,7 @@ bash ~/.dsh/bin/ai-egress-guard.sh --check-only
 bash ~/.dsh/bin/ai-egress-guard.sh
 ```
 
-`com.b612.ai-egress-guard` 负责生产巡检和恢复，`com.b612.ai-egress-scout` 负责热备。通常无须手动启动；不能只看退出码。部署和验收见 `README.md`，修改源码后须部署并检查两个 LaunchAgent 和新一轮状态。
+`com.b612.ai-egress-guard` 常驻，监听拨号失败和系统网络变化，约 30 秒兜底巡检。通常无须手动启动；不能只看退出码。部署和验收见 `README.md`，修改源码后须部署并检查单个守护、两个监听源和新一轮状态。
 
 ## 3. 读状态，别靠日志猜
 
@@ -37,8 +37,8 @@ bash ~/.dsh/bin/ai-egress-guard.sh
 - `scanning`：正在恢复，不重复启动。没有合格候选时核对组的实际选择是否为 `REJECT`，不要仅凭错误状态宣称已阻断。
 - `control_error`：核对套接字、控制器认证、组和本地映射。控制接口失败时不能确认切换或阻断生效。
 - `selection_changed`、旧版 `restore_failed`、中断或未知异常：停止自动操作，报告原始状态及已核实的事实，不反复重跑。
-
-`~/.dsh/state/ai-egress-standbys.json` 是热备缓存，不是授权依据。常态 1 主力、2 热备、4 冷备；热备尽量每家一个，一家不可用时可由另一家补足。约每 900 秒刷新，缓存有效 1800 秒；冷备按需验证，不做全池普查。无论缓存多新，切换前仍须验证。事件日志 `~/Library/Logs/ai-egress-guard.log` 只用于必要的脱敏排查。
+- `local_offline`：系统明确无网或主力失败且两站直连均不可达。暂停换线，约 5 秒或网络变化时复查，恢复后先隔离验证原主力。只有实时选择 `REJECT` 才能确认已阻断。
+- `blocked`：无合格线路，约 120 秒后重试。复盘用 `~/Library/Logs/ai-egress-guard.log` 的脱敏阶段和耗时，不靠流量字节数判断失败原因。
 
 ## 4. 硬约束
 

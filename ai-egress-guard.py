@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""GPT egress check + independent read-only standby scout. Standard library only."""
+"""Event-driven OpenAI Japan egress guard."""
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import fcntl
-import glob
 import json
 import math
 import os
@@ -17,6 +16,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
+import local_network
 import node_probe
 
 GROUP = 'OPENAI-JP'
@@ -24,10 +24,8 @@ REJECT = 'REJECT'
 TRACE = 'https://chatgpt.com/cdn-cgi/trace'
 URL = 'https://chatgpt.com/backend-api/me'
 PROXY = 'http://127.0.0.1:7897'
-TTL = 1800
-REFRESH = 900
 COOLDOWN = 120
-CACHE_VERSION = 4
+STATE_VERSION = 4
 
 
 def numeric(value):
@@ -75,14 +73,15 @@ class Guard:
         self.home = Path(home or Path.home())
         self.root = self.home / '.dsh/state'
         self.root.mkdir(parents=True, exist_ok=True)
-        self.cache_path = self.root / 'ai-egress-standbys.json'
         self.policy_path = self.root / 'ai-egress-jp.json'
         self.members = {}
         self.state_path = self.root / 'ai-egress.json'
         self.log_path = self.home / 'Library/Logs/ai-egress-guard.log'
-        sockets = glob.glob('/var/folders/*/*/T/verge-mihomo.sock')
-        self.sock = sockets[0] if sockets else ''
+        self.sock = None
+        self.http = {}
         self.expected = ''
+        self.reason = 'manual'
+        self.blocked_at = None
 
     @contextmanager
     def lock(self, name, blocking=False, shared=False):
@@ -105,7 +104,7 @@ class Guard:
 
     def api(self, path, body=None, timeout=3, delete=False):
         if not self.sock:
-            raise ControlError('Clash socket missing')
+            self.sock = node_probe.production_socket()
         args = ['curl', '-q', '-fsS', '--connect-timeout', '1', '-m', str(timeout),
                 '--noproxy', '*', '--unix-socket', self.sock,
                 '-H', 'Authorization: Bearer ' + os.environ.get('CLASH_API_SECRET', 'set-your-secret')]
@@ -176,6 +175,7 @@ class Guard:
             quality = ('measured' if not r.returncode and all(v is not None for v in sizes.values())
                        else 'partial' if any(v is not None for v in sizes.values()) else 'unknown')
             self.traffic('production_http', quality, sizes)
+            self.http = self.http_result('endpoint', r.returncode, code)
             return r.returncode == 0 and code in ('200', '401')
         except BaseException:
             self.traffic('production_http', 'unknown', sizes)
@@ -190,6 +190,7 @@ class Guard:
         size = len(body.encode()) if not result.returncode else None
         self.traffic('production_http', 'partial' if size is not None else 'unknown',
                      dict(request_headers=None, upload_body=None, response_headers=None, download_body=size))
+        self.http = self.http_result('region', result.returncode, code)
         if not result.returncode and code == '200':
             return node_probe.parse_country(200, body.encode())
         return None
@@ -204,34 +205,47 @@ class Guard:
         return (r.stdout.strip() == 'No network information' or
                 (len(flags) == 2 and all(int(f, 16) == 0 for f in flags)))
 
-    def wait_network_change(self):
-        # Only launchd waits. No guard lock held. A missed notification or
-        # unavailable notifyd must not stall recovery or cause a spin loop.
-        try:
-            event = subprocess.run(['/usr/bin/notifyutil', '-1', 'com.apple.system.config.network_change'],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            if event.returncode:
-                time.sleep(5)
-        except subprocess.TimeoutExpired:
-            pass
-        except OSError:
-            time.sleep(5)
-
     def monitor(self):
-        while self.check() == 'local_offline':
-            self.wait_network_change()
+        import guard_events
+        guard_events.monitor(lambda reason: self.check(reason=reason),
+                             node_probe.production_socket, self.log)
 
-    def production_ok(self):
-        for attempt in range(2):
-            country = self.trace()
-            if country and country != 'JP':
-                return False
-            if country == 'JP' and self.probe():
-                return True
-            if not attempt:
-                time.sleep(2)
+    @staticmethod
+    def http_result(stage, rc, code):
+        return dict(stage=stage, curl=rc, http=int(code) if re.fullmatch('[0-9]{3}', code) else None)
+
+    def internet(self):
+        return local_network.online(self.run, self.log)
+
+    def production(self, readonly=False):
+        # Retry immediately alongside the two direct checks. A confirmed region
+        # violation must be blocked before waiting for any network diagnosis.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            online = None
+            for attempt in (1, 2):
+                started = time.monotonic()
+                self.http = {}
+                country = self.trace()
+                foreign = bool(country and country != 'JP')
+                ok = country == 'JP' and self.probe()
                 self.assert_selection()
-        return False
+                if not ok or attempt == 2 or self.reason != 'timer':
+                    self.log('production', trigger=self.reason, slot=self.slot(self.expected), attempt=attempt,
+                             result='ok' if ok else 'non_jp' if foreign else 'failed',
+                             elapsed_ms=round((time.monotonic()-started)*1000), **self.http)
+                if ok:
+                    return 'healthy'
+                if foreign or attempt == 2:
+                    if readonly:
+                        return 'probe_failed'
+                    self.block()
+                    connected = online.result() if online else self.internet()
+                    if not connected or self.local_offline():
+                        return 'local_offline'
+                    return 'probe_failed'
+                if not readonly:
+                    online = pool.submit(self.internet)
+                self.assert_selection()
 
     def group(self):
         data = self.api('proxies/' + GROUP)
@@ -263,33 +277,32 @@ class Guard:
     def provider_of(self, node):
         return self.members.get(node)
 
-    def probe_region(self, node):
-        """Isolated real-egress probe for one node. Returns (country|None, reachable).
+    def slot(self, node):
+        return list(self.members).index(node)+1 if node in self.members else None
 
-        Never touches the production group; the probe runs through a short-lived
-        second mihomo core configured from the provider's own node definition.
-        ``reachable`` is True/False when the OpenAI endpoint was tested through the
-        node, and None when the probe deliberately did not test it (unknown location never
-        authorizes promotion). Failures of every kind are reported as
-        (None, False) so nothing is promoted on incomplete evidence.
-        """
-        provider = self.provider_of(node)
-        if not provider:
-            return None, False
+    def probe_region(self, node):
+        started = time.monotonic()
         try:
-            result = node_probe.probe_node(provider, node)
-        except Interrupted:
-            raise
-        except Exception as e:  # probe must never crash the scout
-            self.log('region_probe_error', node=node, error=type(e).__name__)
-            return None, False
-        country = result.get('country')
-        country = country if isinstance(country, str) and len(country) == 2 else None
-        reachable = result.get('reachable')
-        # Keep "not tested" (None) distinct from "tested and failed" (False);
-        # only an explicit True may promote a node.
-        reachable = reachable if isinstance(reachable, bool) else None
-        return (country.upper() if country else None), reachable
+            result = node_probe.probe_node(self.provider_of(node), node)
+            country = result.get('country')
+            reachable = result.get('reachable') is True
+            status = result.get('openai_status')
+            if country == 'JP':
+                reason = 'ok' if reachable else 'endpoint_failed'
+            elif country:
+                reason = 'non_jp'
+            elif result.get('region_error'):
+                reason = 'region_failed'
+            elif result.get('reason') == 'unsupported mihomo version':
+                reason = 'unsupported_version'
+            else:
+                reason = 'setup_failed'
+        except Exception:
+            country, reachable, status, reason = None, False, None, 'probe_error'
+        self.log('candidate', slot=self.slot(node), result=reason,
+                 http=status if type(status) is int else None,
+                 elapsed_ms=round((time.monotonic()-started)*1000))
+        return country, reachable
 
     def log(self, event, **fields):
         try:
@@ -304,79 +317,11 @@ class Guard:
         old = load(self.state_path)
         now = time.time()
         success = now if status == 'healthy' else old.get('success_at', 0)
-        atomic(self.state_path, dict(version=CACHE_VERSION, status=status, node=self.expected,
+        atomic(self.state_path, dict(version=STATE_VERSION, status=status, node=self.expected,
                                      checked_at=now, success_at=success, **fields))
         if (old.get('status'), old.get('node')) != (status, self.expected):
-            self.log(status, node=self.expected)
-
-    def standbys(self, cache):
-        if cache.get('version') != CACHE_VERSION or not isinstance(cache.get('candidates'), list):
-            return []
-        now = time.time()
-        valid = []
-        for entry in cache['candidates']:
-            if not isinstance(entry, dict):
-                continue
-            n, ts = entry.get('node'), entry.get('success_at')
-            if (isinstance(n, str) and n in self.members and n != self.expected and n not in valid
-                    and entry.get('provider') == self.members[n] and numeric(ts) and 0 <= now-ts < TTL):
-                valid.append(n)
-        return valid[:2]
-
-    def verified(self, node):
-        country, reachable = self.probe_region(node)
-        self.assert_selection()
-        return country == 'JP' and reachable is True
-
-    def scout(self, force=False):
-        # Never hold the production lock across isolated network checks.
-        with self.lock('ai-egress-scout.lock') as acquired:
-            if not acquired:
-                return
-            try:
-                group = self.group()
-                self.expected = group['now']
-                if self.expected == REJECT:
-                    return
-                cache = load(self.cache_path)
-                due = cache.get('next_refresh')
-                if (not force and cache.get('version') == CACHE_VERSION
-                        and cache.get('primary') == self.expected and numeric(due)
-                        and 0 < due-time.time() <= REFRESH):
-                    return
-                self.members = self.inventory(group)
-                if self.expected not in self.members:
-                    return
-                own = self.members[self.expected]
-                warm = self.standbys(cache)
-                pool = list(dict.fromkeys(warm + [n for n in self.members if n != self.expected]))
-                pool.sort(key=lambda n: self.members[n] == own)
-                chosen, used, tried = [], set(), set()
-                # One per provider first; only spend a second slot on the same
-                # provider once the other has no viable standby.
-                for fill in (False, True):
-                    for n in pool:
-                        if len(chosen) == 2:
-                            break
-                        source = self.members[n]
-                        if n in tried or (not fill and source in used):
-                            continue
-                        if self.local_offline():
-                            return
-                        tried.add(n)
-                        if self.verified(n):
-                            chosen.append(dict(node=n, provider=source, success_at=time.time()))
-                            used.add(source)
-                with self.lock('ai-egress.lock') as idle:
-                    if not idle or self.inventory(self.assert_selection()) != self.members:
-                        return
-                    now = time.time()
-                    atomic(self.cache_path, dict(version=CACHE_VERSION, primary=self.expected,
-                           candidates=chosen, checked_at=now, next_refresh=now+REFRESH,
-                           status='ready' if len(chosen) == 2 else 'insufficient'))
-                    self.log('standbys_refreshed', count=len(chosen), scanned=len(tried))
-            except (ControlError, node_probe.ProbeError, SelectionChanged, Interrupted):
-                return
+            self.log(status, slot=self.slot(self.expected), trigger=self.reason)
+        return status
 
     def select(self, target):
         if target != REJECT:
@@ -387,6 +332,9 @@ class Guard:
         self.api('proxies/' + GROUP, {'name': target})
         self.expected = target
         self.assert_selection()
+        if target == REJECT and self.blocked_at is None:
+            self.blocked_at = time.monotonic()
+            self.log('reject', trigger=self.reason)
         return True
 
     def block(self):
@@ -413,118 +361,129 @@ class Guard:
         if failed and failed.intersection(streams()):
             raise ControlError('Failed to close old OpenAI streams')
 
-    def recovery_candidates(self, origin, pool):
-        warm = [n for n in self.standbys(load(self.cache_path)) if n != origin]
-        own = self.provider_of(origin)
-        warm.sort(key=lambda n: self.members[n] == own)
-        # Workers only probe. Selection checks and all production I/O stay on
-        # the caller thread, including when the other probe is still running.
-        pending = {n: pool.submit(self.probe_region, n) for n in warm}
-        while pending:
-            wait(pending.values(), return_when=FIRST_COMPLETED)
-            first = next(iter(pending))
-            if (len(pending) == 2 and not pending[first].done()
-                    and self.members[first] != own and self.members[warm[1]] == own):
-                # Prefer a near-tie across providers, never a whole slow timeout.
-                wait([pending[first]], timeout=0.25)
-            n = next(n for n, job in pending.items() if job.done())
-            country, reachable = pending.pop(n).result()
-            self.assert_selection()
-            yield n, country == 'JP' and reachable is True
-        cold = [n for n in self.members if n != origin and n not in warm]
-        for n in sorted(cold, key=lambda n: self.members[n] == own):
-            yield n, None  # verify cold candidates lazily after the offline check
+    def offline(self, resume, readonly=False):
+        if not readonly and self.expected != REJECT:
+            self.block()
+        self.assert_selection()
+        # This is a hint, never a pass. Revalidate membership and both probes.
+        return self.record('local_offline', resume=resume if isinstance(resume, str) else None)
 
-    def recover(self, origin):
-        previous = load(self.state_path)
-        retry = previous.get('retry_at')
-        if (origin == REJECT and previous.get('version') == CACHE_VERSION
-                and numeric(retry) and 0 < retry-time.time() <= COOLDOWN):
-            self.record('blocked', retry_at=retry)
-            return
-        self.record('scanning')
-        if self.local_offline():
-            self.assert_selection()
-            self.record('local_offline')
-            return 'local_offline'
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            for n, valid in self.recovery_candidates(origin, pool):
-                if self.local_offline():
-                    self.assert_selection()
-                    self.record('local_offline')
-                    return 'local_offline'
-                if valid is None:
-                    valid = self.verified(n)
-                if not valid or not self.select(n):
-                    continue
-                if self.production_ok():
-                    self.assert_selection()
-                    self.record('healthy')
-                    self.log('recovered', node=n)
-                    return
-                self.block()
+    def since_block(self):
+        if self.blocked_at is not None:
+            return round((time.monotonic()-self.blocked_at)*1000)
+
+    def try_candidate(self, node, proof, resume):
         self.assert_selection()
         if self.local_offline():
-            self.record('local_offline')
-            return 'local_offline'
-        self.record('blocked', retry_at=time.time()+COOLDOWN)
+            return self.offline(resume)
+        country, reachable = proof
+        if country != 'JP' or reachable is not True or not self.select(node):
+            return None
+        self.log('promoted', slot=self.slot(node), since_reject_ms=self.since_block())
+        result = self.production()
+        self.assert_selection()
+        if result == 'healthy':
+            self.log('recovered', slot=self.slot(node), since_reject_ms=self.since_block())
+            return self.record('healthy')
+        if result == 'local_offline':
+            return self.offline(node)
+        # production() has already re-blocked and drained the failed promotion.
+        return None
 
-    def check(self, readonly=False):
+    def recover(self, origin, resume=None):
+        self.record('scanning')
+        if self.local_offline():
+            return self.offline(resume or origin)
+        if isinstance(resume, str) and resume in self.members:
+            status = self.try_candidate(resume, self.probe_region(resume), resume)
+            if status:
+                return status
+        # Workers have no authority to select a node. Promote in completion
+        # order, without waiting for slower checks or preferring a provider.
+        candidates = [n for n in self.members if n not in (origin, resume)]
+        if candidates:
+            self.log('race', count=len(candidates))
+            with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+                pending = {pool.submit(self.probe_region, n): n for n in candidates}
+                for job in as_completed(pending):
+                    status = self.try_candidate(pending[job], job.result(), resume or origin)
+                    if status:
+                        return status
+        self.assert_selection()
+        if self.local_offline() or (self.members and not self.internet()):
+            return self.offline(resume or origin)
+        return self.record('blocked', retry_at=time.time()+COOLDOWN)
+
+    def check(self, readonly=False, reason='manual'):
         with self.lock('ai-egress.lock') as acquired:
             if not acquired:
                 return
+            # A long-lived daemon must not use a previous invocation's socket,
+            # selector expectation or membership after a controller restart.
+            self.blocked_at = None
+            self.sock, self.expected, self.members, self.reason = None, '', {}, reason
             try:
                 group = self.group()
                 self.expected = origin = group['now']
+                old = load(self.state_path)
+                resume = old.get('resume') if origin == REJECT else origin
                 if self.local_offline():
-                    if not readonly:
-                        self.block()
-                    self.assert_selection()
-                    # Replacing the state also discards any old retry_at.
-                    self.record('local_offline')
-                    return 'local_offline'
+                    return self.offline(resume, readonly)
                 self.members = self.inventory(group)
-                if origin in self.members and self.production_ok():
+                if origin in self.members:
+                    status = self.production(readonly)
                     self.assert_selection()
-                    self.record('healthy')
-                    return
+                    if status == 'local_offline':
+                        return self.offline(origin)
+                    if status == 'healthy' or readonly:
+                        return self.record(status)
+                    return self.recover(origin)
                 self.assert_selection()
                 if readonly:
                     if origin != REJECT:
-                        self.record('probe_failed')
-                    else:
-                        self.record('blocked', retry_at=load(self.state_path).get('retry_at', 0))
-                    return
+                        return self.record('probe_failed')
+                    if old.get('status') == 'local_offline':
+                        return self.offline(resume, True)
+                    return self.record('blocked', retry_at=old.get('retry_at', 0))
+                retry = old.get('retry_at')
+                if (origin == REJECT and old.get('version') == STATE_VERSION
+                        and numeric(retry) and 0 < retry-time.time() <= COOLDOWN):
+                    return self.record('blocked', retry_at=retry)
                 self.block()
-                return self.recover(origin)
+                if self.members and not self.internet():
+                    return self.offline(resume)
+                return self.recover(origin, resume if origin == REJECT else None)
             except SelectionChanged:
-                self.record('selection_changed')
+                return self.record('selection_changed')
             except (ControlError, node_probe.ProbeError, Interrupted) as exc:
                 if not readonly and self.expected:
                     try:
                         self.block()
-                    except (SelectionChanged, ControlError):
+                    except (SelectionChanged, ControlError, node_probe.ProbeError):
                         pass
-                self.record('interrupted' if isinstance(exc, Interrupted) else 'control_error')
+                if isinstance(exc, Interrupted):
+                    self.record('interrupted')
+                    raise
+                return self.record('control_error')
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['check', 'scout', 'monitor'], nargs='?', default='check')
+    parser.add_argument('mode', choices=['check', 'monitor'], nargs='?', default='check')
     parser.add_argument('--check-only', action='store_true')
-    parser.add_argument('--force', action='store_true', help='Refresh scout immediately (never selects nodes)')
     args = parser.parse_args()
     def interrupt(*_):
         raise Interrupted()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, interrupt)
     guard = Guard()
-    if args.mode == 'scout':
-        guard.scout(force=args.force)
-    elif args.mode == 'monitor' and not args.check_only:
-        guard.monitor()
-    else:
-        guard.check(readonly=args.check_only)
+    try:
+        if args.mode == 'monitor' and not args.check_only:
+            guard.monitor()
+        else:
+            guard.check(readonly=args.check_only)
+    except Interrupted:
+        pass
 
 
 if __name__ == '__main__':

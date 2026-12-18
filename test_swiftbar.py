@@ -49,15 +49,12 @@ class MenuTests(unittest.TestCase):
         return result.stdout
 
     def test_compact_menu_and_actions(self):
-        rows = [dict(node=name, success_at=self.now) for name in (self.node, 'B', 'B', 'C', 'other', 'REJECT', 'foreign')]
-        rows[1]['success_at'] -= 901
-        rows[2]['success_at'] -= 901
-        rows[3]['success_at'] -= 1800
-        (self.state / 'ai-egress-standbys.json').write_text(json.dumps(dict(version=4, candidates=rows)))
         menu = self.render()
         self.assertTrue(menu.startswith('🟢\n'))
         self.assertIn('当前节点\t🇯🇵 Japan 01 |', menu)
-        self.assertIn('备用节点\t1 个 |', menu)
+        self.assertNotIn('备用节点', menu)
+        self.assertNotIn('热备', menu)
+        self.assertIn('上次探测\t', menu)
         self.assertIn('电池供电\t78%', menu)
         self.assertNotIn('最近动作', menu)
         self.assertEqual(menu.count('--合盖'), 4)
@@ -77,10 +74,12 @@ class MenuTests(unittest.TestCase):
 
     def test_local_offline_only_claims_block_with_live_reject(self):
         self.record['status'] = 'local_offline'
-        self.assertIn('本机断网', self.render())
-        self.assertNotIn('已阻断', self.render())
+        menu = self.render()
+        self.assertIn('本机网络检查未通过', menu)
+        self.assertNotIn('本机断网', menu)
+        self.assertNotIn('已阻断', menu)
         self.node = self.record['node'] = 'REJECT'
-        self.assertIn('本机断网，已阻断', self.render())
+        self.assertIn('本机网络检查未通过，已阻断', self.render())
 
     def test_blocked_requires_live_reject(self):
         self.record['status'] = 'blocked'
@@ -90,10 +89,9 @@ class MenuTests(unittest.TestCase):
         (self.state / 'ai-egress-jp.json').unlink()
         self.assertIn('未获准出口', self.render())
 
-    def test_old_cache_is_not_counted(self):
-        cache = dict(version=3, candidates=[dict(node='B', success_at=self.now)])
-        (self.state / 'ai-egress-standbys.json').write_text(json.dumps(cache))
-        self.assertIn('备用节点\t— |', self.render())
+    def test_old_state_version_cannot_show_green(self):
+        self.record['version'] = 3
+        self.assertIn('等待探测', self.render())
 
     def test_long_node_cannot_expand_or_add_menu_commands(self):
         self.node = '日本' * 80 + '07|v123'

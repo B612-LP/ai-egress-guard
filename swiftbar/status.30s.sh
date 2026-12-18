@@ -80,24 +80,6 @@ def node_labels(node):
     return short, full
 
 
-def standby_count(cache, group, allowed, now):
-    # 仅统计有效热备。每 15 分钟刷新，缓存有效期 30 分钟。
-    rows = cache.get('candidates')
-    members = group.get('all')
-    if not allowed or cache.get('version') != 4 or not isinstance(rows, list) or not isinstance(members, list):
-        return '—'
-    nodes = set()
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        name, at = row.get('node'), row.get('success_at')
-        if (isinstance(name, str) and name in allowed and name in members
-                and name not in ('', 'REJECT', group.get('now'))
-                and type(at) in (int, float) and 0 <= now - at < 1800):
-            nodes.add(name)
-    return f'{len(nodes)} 个'
-
-
 root = Path(sys.argv[1])
 group = load(3)
 cur = group.get('now')
@@ -123,11 +105,10 @@ elif kind == 'blocked':
     kind = 'changed'
 elif kind == 'healthy' and cur not in allowed:
     kind = 'unapproved'
-count = standby_count(load(root / 'ai-egress-standbys.json'), group, allowed, now) if cur else '—'
-print(kind, age, count, *node_labels(cur), sep='\t')
+print(kind, age, *node_labels(cur), sep='\t')
 PY
 )
-IFS=$'\t' read -r KIND AGE COUNT NODE FULL_NODE <<<"$RECORD"
+IFS=$'\t' read -r KIND AGE NODE FULL_NODE <<<"$RECORD"
 
 TITLE="🟡"
 case "$KIND" in
@@ -139,8 +120,8 @@ case "$KIND" in
   offline) G_STATE="Clash 未连接"; TITLE="⚪️" ;;
   control_error) G_STATE="控制接口异常"; TITLE="⚪️" ;;
   unapproved) G_STATE="未获准出口"; TITLE="🔴" ;;
-  local_offline) G_STATE="本机断网" ;;
-  offline_blocked) G_STATE="本机断网，已阻断"; TITLE="🔴" ;;
+  local_offline) G_STATE="本机网络检查未通过" ;;
+  offline_blocked) G_STATE="本机网络检查未通过，已阻断"; TITLE="🔴" ;;
   blocked) G_STATE="已阻断"; TITLE="🔴" ;;
   scanning) G_STATE="复查中" ;;
   selection_changed|changed) G_STATE="已换节点" ;;
@@ -155,7 +136,7 @@ status_row() {
   local color
   case "$2" in
     已开启|正常) color='#248A3D,#30D158' ;;
-    已阻断|未获准出口) color='#D70015,#FF453A' ;;
+    *已阻断|未获准出口) color='#D70015,#FF453A' ;;
     已暂停|已关闭|已熄屏|Clash*|控制接口异常) color='#8E8E93' ;;
     *) color='#C77600,#FFB340' ;;
   esac
@@ -172,7 +153,6 @@ echo "---"
 echo "GPT 出口 | size=11"
 row "当前节点" "${NODE:-—}" "symbolize=false emojize=false tooltip=\"$FULL_NODE\""
 status_row "出口探测" "$G_STATE" 'tooltip="检查日本出口与 OpenAI 可达性，不验证模型生成"'
-row "备用节点" "${COUNT:-—}" 'tooltip="热备每 15 分钟复查，30 分钟过期；切换前再次验证"'
 row "上次探测" "${AGE:-—}"
 echo "---"
 echo ":waveform.path.ecg:  立即探测 | bash=$HOME/.dsh/bin/ai-egress-guard.sh terminal=false refresh=true tooltip=\"运行一轮守护，故障时可能切换出口\""

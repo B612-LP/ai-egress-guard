@@ -1,4 +1,4 @@
-"""Offline scout regression tests; no Clash process or user files are touched."""
+"""Offline guard regression tests; no Clash process or user files are touched."""
 import importlib.util
 import json
 import os
@@ -134,9 +134,7 @@ class JapanTests(unittest.TestCase):
         self.g.trace = mock.Mock(return_value='JP')
         self.outcomes = {}
         self.g.probe_region = self.isolated
-        sleep = mock.patch.object(guard.time, 'sleep')
-        sleep.start()
-        self.addCleanup(sleep.stop)
+        self.g.internet = mock.Mock(return_value=True)
 
     def isolated(self, n):
         self.calls.append(n)
@@ -162,9 +160,6 @@ class JapanTests(unittest.TestCase):
     def state(self):
         return guard.load(self.g.state_path)
 
-    def cache(self):
-        return guard.load(self.g.cache_path)
-
     def test_production_trace_anonymous_and_minimal_telemetry(self):
         for output, country in [('h=chatgpt.com\nloc=JP\n200', 'JP'),
                                 ('h=chatgpt.com\nloc=US\n200', 'US'),
@@ -187,30 +182,81 @@ class JapanTests(unittest.TestCase):
             self.g.run = mock.Mock(return_value=subprocess.CompletedProcess([], rc, text, ''))
             self.assertEqual(guard.Guard.local_offline(self.g), offline)
 
-    def test_offline_scout_and_check_only_do_not_switch_or_probe(self):
+    def test_direct_checks_parallel_anonymous_one_success_suffices(self):
+        barrier = threading.Barrier(2, timeout=2)
+        def run(args, timeout):
+            barrier.wait()
+            self.assertIn('--head', args)
+            self.assertEqual(args[args.index('--noproxy')+1], '*')
+            self.assertNotIn('-H', args)
+            self.assertNotIn('-L', args)
+            self.assertNotIn('chatgpt', args[-1])
+            return subprocess.CompletedProcess(args, 0 if 'qq.com' in args[-1] else 28, '403')
+        self.assertTrue(guard.local_network.online(run, self.g.log))
+        self.assertFalse(guard.local_network.online(lambda *a: subprocess.CompletedProcess([], 28, '000'), self.g.log))
+
+    def test_direct_check_does_not_wait_for_slow_site_after_success(self):
+        release = threading.Event()
+        waited = []
+        def run(args, timeout):
+            if 'qq.com' in args[-1]:
+                waited.append(release.wait(2))
+            return subprocess.CompletedProcess(args, 0, '200')
+        try:
+            self.assertTrue(guard.local_network.online(run, self.g.log))
+            self.assertNotIn(False, waited)
+        finally:
+            release.set()
+
+    def test_offline_readonly_does_not_switch_or_probe(self):
         self.g.local_offline.return_value = True
-        self.g.scout(force=True)
         self.g.check(readonly=True)
         self.assertEqual(self.state()['status'], 'local_offline')
         self.assertEqual(self.changes+self.closed+self.calls, [])
         self.g.trace.assert_not_called()
+        self.g.internet.assert_not_called()
 
-    def test_monitor_waits_unlocked_and_revalidates_after_reconnect(self):
-        self.g.local_offline.return_value = True
-        def wake():
-            with self.g.lock('ai-egress.lock') as free:
-                self.assertTrue(free)
-            self.assertEqual(self.current, 'REJECT')
-            self.assertEqual(self.calls, [])
-            self.assertEqual(self.state()['status'], 'local_offline')
-            self.g.local_offline.return_value = False
-        self.g.wait_network_change = wake
-        self.outcomes[self.a] = ('US', True)
-        self.g.monitor()
-        self.assertEqual(self.calls, [self.a, self.b])
-        self.assertEqual(self.changes, ['REJECT', self.b])
+    def test_internet_and_retry_parallel_transient_failure_keeps_primary(self):
+        barrier = threading.Barrier(2, timeout=2)
+        def internet():
+            barrier.wait()
+            return False
+        def trace():
+            if self.g.trace.call_count == 1:
+                return None
+            barrier.wait()
+            return 'JP'
+        self.g.internet.side_effect = internet
+        self.g.trace.side_effect = trace
+        self.assertEqual(self.g.check(reason='warning'), 'healthy')
+        self.assertEqual(self.changes+self.calls, [])
+
+    def test_network_down_no_scan_revalidate_original_on_reconnect(self):
+        self.current = self.y
+        self.g.trace.return_value = None
+        self.g.internet.return_value = False
+        self.assertEqual(self.g.check(), 'local_offline')
+        self.assertEqual(self.current, 'REJECT')
+        self.assertEqual(self.g.check(readonly=True), 'local_offline')
+        self.assertEqual(self.g.check(), 'local_offline')
+        self.assertNotIn('retry_at', self.state())
+        self.assertEqual(self.calls, [])
+        self.g.trace.return_value = 'JP'
+        self.g.internet.return_value = True
+        self.assertEqual(self.g.check(reason='network'), 'healthy')
+        self.assertEqual(self.calls, [self.y])
+        self.assertEqual(self.changes, ['REJECT', self.y])
         self.g.probe.assert_called_once()
-        self.assertEqual(self.state()['status'], 'healthy')
+
+    def test_offline_original_must_still_qualify(self):
+        self.g.local_offline.return_value = True
+        self.g.check()
+        self.g.local_offline.return_value = False
+        self.outcomes[self.a] = ('US', True)
+        self.assertEqual(self.g.check(), 'healthy')
+        self.assertEqual(self.calls[0], self.a)
+        self.assertCountEqual(self.calls, self.nodes)
+        self.assertNotEqual(self.current, self.a)
 
     def test_offline_clears_previous_cooldown(self):
         self.current = self.g.expected = 'REJECT'
@@ -222,13 +268,20 @@ class JapanTests(unittest.TestCase):
         self.g.check()
         self.assertEqual(self.state()['status'], 'healthy')
 
-    def test_disconnect_mid_recovery_stops_scanning(self):
+    def test_disconnect_mid_recovery_stops_promotion(self):
         self.current = 'REJECT'
-        self.g.local_offline.side_effect = [False, False, False, True]
-        self.outcomes[self.a] = (None, False)
+        self.g.local_offline.side_effect = [False, False, True]
         self.assertEqual(self.g.check(), 'local_offline')
-        self.assertEqual(self.calls, [self.a])
         self.assertEqual(self.current, 'REJECT')
+        self.assertEqual(self.changes, [])
+
+    def test_second_outage_during_resume_keeps_original_hint(self):
+        self.g.local_offline.return_value = True
+        self.g.check()
+        self.g.local_offline.side_effect = [False, False, True]
+        self.assertEqual(self.g.check(), 'local_offline')
+        self.assertEqual(self.state()['resume'], self.a)
+        self.assertEqual(self.changes, ['REJECT'])
 
     def test_healthy_primary_sticky_no_discovery(self):
         self.current = self.y
@@ -237,81 +290,71 @@ class JapanTests(unittest.TestCase):
         self.assertEqual(self.state()['version'], 4)
         self.assertEqual(self.changes + self.calls, [])
 
-    def test_scout_two_only_no_production_lock_while_testing(self):
-        def check_lock(n):
-            with self.g.lock('ai-egress.lock') as idle:
-                self.assertTrue(idle)
-            return self.isolated(n)
-        self.g.probe_region = check_lock
-        self.g.scout()
-        self.g.scout()
-        cache = self.cache()
-        self.assertEqual(cache['next_refresh'] - cache['checked_at'], 900)
-        self.assertEqual(cache['version'], 4)
-        self.assertEqual(cache['status'], 'ready')
-        self.assertEqual([e['node'] for e in cache['candidates']], [self.x, self.b])
-        self.assertEqual(self.calls, [self.x, self.b])
-        self.g.scout(force=True)
-        self.assertEqual(self.calls, [self.x, self.b]*2)
-        self.assertEqual(self.changes, [])
+        self.g.internet.assert_not_called()
 
-    def test_scout_fills_two_from_same_provider_when_needed(self):
-        self.outcomes = {self.x: ('US', True), self.y: (None, True)}
-        self.g.scout()
-        self.assertEqual([n['node'] for n in self.cache()['candidates']], [self.b, self.c])
-        self.assertEqual(self.calls, [self.x, self.y, self.b, self.c])
-
-    def test_cross_provider_first_after_block_only_target_streams_close(self):
-        self.g.scout()
-        self.calls.clear()
-        self.g.trace.side_effect = ['US', 'JP']
-        self.g.check()
-        self.assertEqual(self.changes, ['REJECT', self.x])
-        self.assertEqual(self.closed, ['connections/old'])
-        self.assertCountEqual(self.calls, [self.x, self.b])
-        self.assertEqual(self.state()['status'], 'healthy')
-        self.g.probe.assert_called_once()
-
-    def test_parallel_warm_reuses_result_after_production_failure(self):
-        self.g.scout()
-        self.calls.clear()
-        barrier = threading.Barrier(2, timeout=2)
+    def test_six_way_race_first_ready_promotes_on_main_thread(self):
+        barrier = threading.Barrier(6, timeout=3)
+        promoted = threading.Event()
         def concurrent(n):
             barrier.wait()
-            return self.isolated(n)
-        self.g.probe_region = concurrent
-        self.g.trace.side_effect = ['US', None, None, 'JP']
-        self.g.check()
-        self.assertCountEqual(self.calls, [self.x, self.b])
-        self.assertEqual(self.changes, ['REJECT', self.x, 'REJECT', self.b])
-        self.assertEqual(self.state()['status'], 'healthy')
-
-    def test_slow_cross_provider_does_not_delay_ready_promotion(self):
-        self.g.scout()
-        promoted = threading.Event()
-        def slow(n):
-            if n == self.x:
-                self.assertTrue(promoted.wait(2))
+            if n != self.y:
+                self.assertTrue(promoted.wait(3))
             return self.isolated(n)
         def trace():
             self.assertIs(threading.current_thread(), threading.main_thread())
             if self.current == self.a:
                 return 'US'
-            self.assertEqual(self.current, self.b)
+            self.assertEqual(self.current, self.y)
             promoted.set()
             return 'JP'
-        self.g.probe_region = slow
+        def online():
+            self.assertEqual(self.current, 'REJECT')
+            return True
+        self.g.internet.side_effect = online
+        self.g.probe_region = concurrent
         self.g.trace.side_effect = trace
-        self.g.check()
-        self.assertEqual(self.changes, ['REJECT', self.b])
-        self.assertEqual(self.state()['status'], 'healthy')
+        self.assertEqual(self.g.check(), 'healthy')
+        self.assertCountEqual(self.calls, self.nodes[1:])
+        self.assertEqual(self.changes, ['REJECT', self.y])
+        self.assertEqual(self.closed, ['connections/old'])
+        log = self.g.log_path.read_text()
+        self.assertIn(' reject ', log)
+        self.assertEqual(log.count('since_reject_ms'), 2)
+        self.assertNotIn(self.y, log)
+        self.g.probe.assert_called_once()
 
-    def test_offline_after_warm_probe_prevents_promotion(self):
-        self.g.scout()
-        self.g.trace.return_value = 'US'
-        self.g.local_offline.side_effect = [False, False, True]
-        self.assertEqual(self.g.check(), 'local_offline')
-        self.assertEqual(self.changes, ['REJECT'])
+    def test_production_failure_reblocks_then_uses_next_proof(self):
+        self.g.trace.side_effect = [None, None, 'US', 'JP']
+        self.assertEqual(self.g.check(), 'healthy')
+        self.assertCountEqual(self.calls, self.nodes[1:])
+        self.assertEqual(self.changes[::2], ['REJECT', 'REJECT'])
+        self.assertEqual(len(set(self.changes[1::2])), 2)
+        self.assertEqual(self.closed, ['connections/old']*2)
+
+    def test_only_explicit_positive_proof_is_eligible(self):
+        self.g.trace.side_effect = ['US', 'JP']
+        self.outcomes = dict(zip(self.nodes[1:], [(None, True), ('JP', None), ('DE', True),
+                                                  ('JP', False), ('JP', 1), ('JP', True)]))
+        self.assertEqual(self.g.check(), 'healthy')
+        self.assertEqual(self.changes, ['REJECT', self.y])
+
+    def test_diagnostics_redact_raw_errors_and_node_names(self):
+        self.g.members = self.pins
+        with mock.patch.object(guard.node_probe, 'probe_node', return_value={
+                'country': 'JP', 'reachable': False, 'openai_status': 403, 'reason': 'PRIVATE'}):
+            self.assertEqual(guard.Guard.probe_region(self.g, self.a), ('JP', False))
+        log = self.g.log_path.read_text()
+        self.assertNotIn(self.a, log)
+        self.assertNotIn('PRIVATE', log)
+        for field in ['elapsed_ms', '403', 'endpoint_failed', 'slot']:
+            self.assertIn(field, log)
+
+    def test_reused_guard_never_blocks_stale_selection_when_controller_lost(self):
+        self.g.check()
+        self.g.group = mock.Mock(side_effect=guard.ControlError)
+        self.g.block = mock.Mock()
+        self.assertEqual(self.g.check(), 'control_error')
+        self.g.block.assert_not_called()
 
     def test_unknown_retries_first(self):
         self.g.trace.side_effect = [None, 'JP']
@@ -324,17 +367,6 @@ class JapanTests(unittest.TestCase):
         self.g.check(readonly=True)
         self.assertEqual(self.state()['status'], 'probe_failed')
         self.assertEqual(self.closed + self.calls + self.changes, [])
-
-    def test_warm_must_reverify_before_cold_and_recheck_production(self):
-        self.g.scout()
-        self.calls.clear()
-        self.outcomes = {self.x: (None, True), self.b: ('JP', False)}
-        self.g.trace.side_effect = ['US', 'US', 'JP']
-        self.g.check()
-        self.assertCountEqual(self.calls[:2], [self.x, self.b])
-        self.assertEqual(self.calls[2:], [self.y, self.c])
-        self.assertEqual(self.changes, ['REJECT', self.y, 'REJECT', self.c])
-        self.assertEqual(self.state()['node'], self.c)
 
     def test_reject_cooldown_and_automatic_recovery(self):
         self.g.trace.return_value = 'US'
@@ -351,7 +383,8 @@ class JapanTests(unittest.TestCase):
         with mock.patch.object(guard.time, 'time', return_value=time.time()+121):
             self.g.check()
         self.assertEqual(self.state()['status'], 'healthy')
-        self.assertEqual(self.changes, ['REJECT', self.a])
+        self.assertIn(self.current, self.nodes)
+        self.assertCountEqual(self.calls, self.nodes)
 
     def test_missing_whitelist_fails_closed(self):
         guard.atomic(self.g.policy_path, {})
@@ -366,17 +399,8 @@ class JapanTests(unittest.TestCase):
         self.pins[self.x] = 'AI-SUB-A'
         guard.atomic(self.g.policy_path, self.pins)
         self.g.check()
-        self.assertEqual(self.changes, ['REJECT', self.b])
-        self.assertEqual(self.calls, [self.b])
-
-    def test_stale_malformed_and_wrong_provider_cache_ignored(self):
-        self.g.scout()
-        cache = self.cache()
-        cache['candidates'][0]['success_at'] -= 1800
-        cache['candidates'][1]['provider'] = 'other'
-        cache['candidates'].extend([None, {'node': []}])
-        self.assertEqual(self.g.standbys(cache), [])
-        self.assertEqual(self.g.standbys(dict(self.cache(), version=3)), [])
+        self.assertIn(self.current, self.nodes[1:5] + [self.y])
+        self.assertCountEqual(self.calls, self.nodes[1:5] + [self.y])
 
     def test_external_switch_during_probe_never_overwritten(self):
         self.g.trace.return_value = 'US'
@@ -394,10 +418,10 @@ class JapanTests(unittest.TestCase):
         def removed(n):
             if n == self.x:
                 self.providers['AI-SUB-B']['proxies'].pop(0)
-            return 'JP', True
+            return 'JP', n == self.x
         self.g.probe_region = removed
         self.g.check()
-        self.assertEqual(self.changes, ['REJECT', self.y])
+        self.assertEqual(self.changes, ['REJECT'])
 
 
 if __name__ == '__main__':
